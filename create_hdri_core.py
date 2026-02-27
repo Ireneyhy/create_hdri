@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+import sys
+import os
+import platform
+import subprocess
+import re
+import logging
+import shutil
+from pathlib import Path
+
+
+
+# --- Global Configuration ---
+SCRIPT_DIR = Path(__file__).resolve().parent
+K_TOOLS_ROOT = Path(os.getenv("K_TOOLS_ROOT"))
+LOG_DIR = SCRIPT_DIR / "_logs"
+
+
+def setup_logging():
+    """Configures logging to file and console."""
+    LOG_DIR.mkdir(exist_ok=True)
+    log_file = LOG_DIR / "createHDRI_py.log"
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] - %(message)s",
+        handlers=[
+            logging.FileHandler(log_file, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+        force=True,
+    )
+
+
+def _sanitize_suffix(label):
+    if not label:
+        return ""
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", str(label)).strip("_")
+    return safe
+
+
+def build_output_basename(raw_path, color_suffix=None):
+    base = Path(raw_path).stem
+    suffix = _sanitize_suffix(color_suffix)
+    if suffix:
+        return f"{base}_{suffix}"
+    return base
+
+
+class Config:
+    """Manages configuration and tool paths for different operating systems."""
+
+    def __init__(self):
+
+        self.platform = sys.platform
+        self.libraw_version = "0.22.0"
+        self.exiftool_version = "13.32"
+
+        # Define tool paths
+        self.nuke_script = SCRIPT_DIR / "nuke_merge.py"
+        self.nuke_file = SCRIPT_DIR / "Nuke_HDRI_Merge/Nuke_HDRI_Merge_v2.nk"
+        self.ptgui_exe = None
+        self.darktable_style = None
+        self.darktable_style_file = None
+        self.darktable_cli = None
+        self.darktable_icc = None
+
+        if self.platform == "win32":
+            self._init_darktable_style()
+            self.dcraw = K_TOOLS_ROOT / f"app/LibRaw/Windows/LibRaw-{self.libraw_version}/bin/dcraw_emu.exe"
+            self.exiftool = K_TOOLS_ROOT / f"app/exiftool/Windows/exiftool-{self.exiftool_version}_64/exiftool.exe"
+            self.darktable_cli = Path("C:/Program Files/darktable/bin/darktable-cli.exe")
+            self.ptgui_exe = Path("C:/Program Files/PTGui/PTGui.exe")
+            self.darktable_icc = Path(
+                os.getenv(
+                    "DARKTABLE_ICC",
+                    str(SCRIPT_DIR / "darktable/color/out/REC2020(Rec709 Gamma).icc"),
+                )
+            )
+        elif self.platform == "linux":
+            self.dcraw = "dcraw_emu"  # Assumes it's in the system PATH
+            self.exiftool = K_TOOLS_ROOT / f"app/exiftool/Linux/Image-ExifTool-{self.exiftool_version}/exiftool"
+            self.ptgui_exe = Path("/opt/ptgui/PTGui")
+        else:
+            logging.error(f"Unsupported operating system: {self.platform}")
+            sys.exit(1)
+
+    def _init_darktable_style(self):
+        """Initializes darktable style values (Windows only)."""
+        style_value = "THETA_Z1_HDRI_IDT_REC2020_v2"
+        style_path = Path(style_value)
+        default_style_file = SCRIPT_DIR / "darktable/THETA_Z1_HDRI_IDT_REC2020_v2.dtstyle"
+        style_file_env = str(default_style_file)
+
+        if style_path.suffix.lower() == ".dtstyle":
+            self.darktable_style = style_path.stem
+            self.darktable_style_file = style_path
+        else:
+            self.darktable_style = style_value
+            self.darktable_style_file = Path(style_file_env)
+
+    def validate_darktable(self):
+        """Validates Darktable CLI availability (Windows only)."""
+        if self.platform != "win32":
+            return False, "Darktable workflow is supported only on Windows."
+        if not self.darktable_cli or not self.darktable_cli.is_file():
+            return False, f"darktable-cli not found: {self.darktable_cli}"
+        if not self.darktable_style:
+            return False, "Darktable style is not configured."
+        if not self.darktable_style_file or not self.darktable_style_file.is_file():
+            return False, f"Darktable style file not found: {self.darktable_style_file}"
+        if not self.darktable_icc or not self.darktable_icc.is_file():
+            return False, f"ICC profile not found: {self.darktable_icc}"
+        return True, ""
+
+    def resolve_ptgui(self):
+        """Resolves the PTGui executable path or returns None."""
+        if isinstance(self.ptgui_exe, Path):
+            return str(self.ptgui_exe) if self.ptgui_exe.is_file() else None
+        if self.ptgui_exe:
+            return shutil.which(str(self.ptgui_exe))
+        return None
+
+    def validate_ptgui(self):
+        """Validates PTGui CLI availability."""
+        ptgui = self.resolve_ptgui()
+        if not ptgui:
+            return False, f"PTGui not found: {self.ptgui_exe}"
+        return True, ""
+
+    def find_nuke_versions(self):
+        """Finds Nuke installations in standard locations."""
+        nuke_paths = {}
+        search_dirs = []
+        print(self.platform)
+        if self.platform == "win32":
+            search_dirs.append(Path("C:/Program Files"))
+        elif self.platform == "linux":
+            search_dirs.append(Path("/opt"))
+
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            logging.info(f"Searching for Nuke in: {sdir}")
+            for path in sdir.glob("Nuke*"):
+                if not path.is_dir():
+                    continue
+
+                match = re.search(r"(Nuke\d+\.\d+)", path.name)
+
+                if match:
+                    base_exe_name = match.group(1)  # "Nuke15.1"
+                    # On Windows, add .exe extension
+                    if self.platform == "win32":
+                        nuke_exe = path / f"{base_exe_name}.exe"
+                    else:
+                        # On Linux, no extension
+                        nuke_exe = path / base_exe_name
+
+                    if nuke_exe.is_file():
+                        full_version_str = path.name.replace("Nuke", "")  # For display, e.g., "15.1v6"
+                        nuke_paths[f"Nuke {full_version_str}"] = nuke_exe
+
+        return nuke_paths
+
+
+def run_command(command_list, purpose="command", env=None, capture_output=True, isolate_qt=False):
+    """Runs an external command and handles errors.
+
+    Args:
+        capture_output: If False, stdout/stderr go directly to console (avoids Qt conflicts)
+        isolate_qt: If True, removes all Qt/GUI environment variables to prevent conflicts
+    """
+    try:
+        logging.info(f"Running {purpose}: {' '.join(map(str, command_list))}")
+
+        # Create isolated environment for Qt-based tools like Nuke
+        if isolate_qt:
+            if env is None:
+                env = os.environ.copy()
+            # Remove all Qt-related environment variables
+            qt_vars = [k for k in env.keys() if any(x in k.upper() for x in
+                      ['QT_', 'PYSIDE', 'PYQT', 'QML', 'QTWEBENGINE', 'DISPLAY'])]
+            for var in qt_vars:
+                env.pop(var, None)
+            # Force headless mode
+            env['QT_QPA_PLATFORM'] = 'offscreen'
+
+        if capture_output:
+            process = subprocess.run(
+                command_list,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            if process.stdout:
+                logging.info(process.stdout)
+            if process.stderr:
+                logging.warning(process.stderr)
+        else:
+            # Don't capture - let output go directly to console/devnull
+            process = subprocess.run(
+                command_list,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+        return True
+    except FileNotFoundError:
+        logging.error(f"Error: Command not found '{command_list[0]}'. Is it installed and in your PATH?")
+        return False
+    except subprocess.CalledProcessError as e:
+        logging.error(f"Error executing {purpose}.")
+        logging.error(f"Return Code: {e.returncode}")
+        return False
+
+
+def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project_template=None):
+    """Run PTGui stitch for a list of input images.
+
+    Creates a .pts project inside export_dir and stitches without GUI.
+    """
+    ptgui_exe = config.resolve_ptgui()
+    if not ptgui_exe:
+        logging.warning(f"PTGui not found: {config.ptgui_exe}. Skipping stitch.")
+        return False
+
+    inputs = [str(p) for p in input_images if p]
+    if not inputs:
+        logging.warning("PTGui stitch skipped: no input images.")
+        return False
+
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    project_path = export_dir / f"{export_dir.parent.name}.pts"
+    cmd_base = [
+        ptgui_exe,
+        "-createproject",
+        *inputs,
+    ]
+    cmd_tail = [
+        "-output",
+        str(project_path),
+        "-stitchnogui",
+        str(project_path),
+    ]
+
+    stitch_ok = False
+    if project_template:
+        template_path = Path(project_template)
+        if template_path.is_file():
+            cmd_with_template = cmd_base + ["-template", str(template_path)] + cmd_tail
+            stitch_ok = run_command(
+                cmd_with_template,
+                "PTGui(template)",
+                capture_output=False,
+                isolate_qt=True,
+            )
+            if not stitch_ok:
+                logging.warning(
+                    f"PTGui template stitch failed ({template_path}). Falling back to default createproject."
+                )
+        else:
+            logging.warning(f"PTGui template not found: {template_path}. Falling back to default createproject.")
+
+    if not stitch_ok:
+        cmd = cmd_base + cmd_tail
+        stitch_ok = run_command(cmd, "PTGui", capture_output=False, isolate_qt=True)
+    return stitch_ok
+
+
+def find_libraw_output(dng_path):
+    """Finds LibRaw TIFF output for a given DNG path."""
+    suffix = dng_path.suffix
+    candidates = [
+        dng_path.with_suffix(f"{suffix}.tiff"),
+        dng_path.with_suffix(f"{suffix}.tif"),
+        dng_path.with_suffix(".dng.tiff"),
+        dng_path.with_suffix(".dng.tif"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def embed_exr_metadata(source_raw, target_exr, exiftool_path):
+    """Embed EXIF metadata into EXR file as attributes using oiiotool."""
+    try:
+        # Extract EXIF from RAW
+        cmd = [
+            str(exiftool_path),
+            "-Make", "-Model", "-LensModel",
+            "-FocalLength", "-FocalLengthIn35mmFormat",
+            "-ExposureTime", "-FNumber", "-ISO",
+            "-DateTimeOriginal", "-Orientation",
+            "-s3",  # Values only
+            str(source_raw),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        if result.returncode != 0:
+            return False
+
+        lines = [line.strip() for line in result.stdout.split('\n') if line.strip()]
+        tags = ["Make", "Model", "LensModel", "FocalLength", "FocalLengthIn35mmFormat",
+               "ExposureTime", "FNumber", "ISO", "DateTimeOriginal", "Orientation"]
+
+        # Build oiiotool command to add attributes
+        oiiotool_cmd = ["oiiotool", str(target_exr)]
+        for i, tag in enumerate(tags):
+            if i < len(lines) and lines[i]:
+                oiiotool_cmd.extend(["--attrib", f"exif:{tag}", lines[i]])
+
+        oiiotool_cmd.extend(["-o", str(target_exr)])
+
+        # Run oiiotool
+        logging.info(f"Running oiiotool to embed metadata: {' '.join(oiiotool_cmd[:10])}...")
+        result = subprocess.run(oiiotool_cmd, capture_output=True, text=True, encoding="utf-8")
+        if result.returncode == 0:
+            logging.info(f"Successfully embedded EXIF metadata into {Path(target_exr).name}")
+            return True
+        else:
+            logging.warning(f"oiiotool failed: {result.stderr}")
+            return False
+    except Exception as e:
+        logging.warning(f"Failed to embed EXR metadata: {e}")
+        return False
+
+
+def run_exiftool(config, source_file, target_file):
+    """Copies EXIF metadata to the output TIFF/EXR if exiftool is available.
+
+    Note: EXR files have limited EXIF support. Only XMP metadata will be copied.
+    """
+    skip_exif = os.environ.get("K_HDRI_SKIP_EXIF", "0").strip().lower()
+    if skip_exif in ("1", "true", "yes", "on"):
+        logging.info("EXIF copy skipped (K_HDRI_SKIP_EXIF enabled).")
+        return False
+    if isinstance(config.exiftool, Path) and not config.exiftool.is_file():
+        logging.warning(f"exiftool not found: {config.exiftool}. Skipping EXIF copy.")
+        return False
+
+    # Check file type - EXR files need special handling
+    target_path = Path(target_file)
+    is_exr = target_path.suffix.lower() == ".exr"
+
+    if is_exr:
+        # For EXR, write EXIF data as native EXR attributes (PTGui compatible)
+        # exiftool maps EXIF tags to EXR:* namespace automatically
+        exiftool_cmd = [
+            config.exiftool,
+            "-overwrite_original",
+            "-m",
+            "-TagsFromFile",
+            source_file,
+            # Copy EXIF/EXIF-IFD0 to EXR attributes
+            "-EXIF:Make",
+            "-EXIF:Model",
+            "-EXIF:LensModel",
+            "-EXIF:FocalLength",
+            "-EXIF:FocalLengthIn35mmFormat",
+            "-EXIF:ExposureTime",
+            "-EXIF:FNumber",
+            "-EXIF:ISO",
+            "-EXIF:DateTimeOriginal",
+            "-EXIF:Orientation",
+            "-EXIF:ImageWidth",
+            "-EXIF:ImageHeight",
+            # Some cameras store in SubIFD
+            "-ExifIFD:FocalLength",
+            "-ExifIFD:FocalLengthIn35mmFormat",
+            "-ExifIFD:ExposureTime",
+            "-ExifIFD:FNumber",
+            "-ExifIFD:ISO",
+            "-ExifIFD:DateTimeOriginal",
+            "-ExifIFD:LensModel",
+            target_file,
+        ]
+    else:
+        # For TIFF, copy all EXIF data (PTGui reads TIFF EXIF natively)
+        exiftool_cmd = [
+            config.exiftool,
+            "-overwrite_original",
+            "-m",
+            "-TagsFromFile",
+            source_file,
+            # Copy all EXIF, IPTC, and XMP
+            "-all:all",
+            # Preserve critical PTGui fields explicitly
+            "-Make",
+            "-Model",
+            "-LensModel",
+            "-FocalLength",
+            "-FocalLengthIn35mmFormat",
+            "-ExposureTime",
+            "-FNumber",
+            "-ISO",
+            "-DateTimeOriginal",
+            "-Orientation",
+            target_file,
+        ]
+    try:
+        logging.info(f"Running exiftool: {' '.join(map(str, exiftool_cmd))}")
+        process = subprocess.run(
+            exiftool_cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if process.stdout:
+            logging.info(process.stdout)
+        if process.stderr:
+            logging.warning(process.stderr)
+        return True
+    except FileNotFoundError:
+        logging.warning(f"exiftool not found: {exiftool_cmd[0]}. Skipping EXIF copy.")
+        return False
+    except subprocess.CalledProcessError as e:
+        logging.warning("exiftool failed (skipping EXIF copy for this file).")
+        if e.stdout:
+            logging.warning(e.stdout)
+        if e.stderr:
+            logging.warning(e.stderr)
+        return False
+
+
+def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2_mode=False):
+    """Converts a camera RAW (DNG/RAF/ARW) to 16-bit TIFF using dcraw_emu (LibRaw).
+
+    Current recipe (non-CHJ2 + CHJ2 placeholder):
+      dcraw_emu -v +M -w -W -H 0 -o 0 -q 11 -g 2.4 12.92 -6 -T -Z <out.tiff> <raw>
+
+    Notes:
+    - We force -o 0 (raw/camera space). IDT happens later in Nuke when needed.
+    - We use -Z to write output into export_dir (avoid writing next to source).
+    """
+    export_dir.mkdir(exist_ok=True)
+
+    raw_path = Path(raw_path)
+    out_tiff = export_dir / f"{build_output_basename(raw_path, color_suffix)}.tiff"
+    if out_tiff.exists():
+        out_tiff.unlink()
+
+    dcraw_cmd = [
+        str(config.dcraw),
+        "-v",
+        "+M",
+        "-w",
+        "-W",
+        "-H",
+        "0",
+        "-o",
+        "0",
+        "-q",
+        "11",
+        "-g",
+        "2.4",
+        "12.92",
+        "-6",
+        "-T",
+        "-Z",
+        str(out_tiff),
+        str(raw_path),
+    ]
+    purpose = "LibRaw(CHJ2)" if chj2_mode else "LibRaw"
+    if not run_command(dcraw_cmd, purpose):
+        return None
+
+    if out_tiff.exists():
+        return out_tiff
+
+    # Fallback: some dcraw builds may ignore -Z
+    original_tiff = find_libraw_output(raw_path)
+    if original_tiff:
+        shutil.move(original_tiff, out_tiff)
+        return out_tiff
+
+    logging.error(f"Expected TIFF output not found for: {raw_path}")
+    return None
