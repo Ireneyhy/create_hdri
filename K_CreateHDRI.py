@@ -310,7 +310,7 @@ class WorkerThread(QThread):
                     nuke_cmd = [
                         self.nuke_exe,
                         "-t",
-                        str(Path(__file__).resolve().parent / "nuke_chj2_apply_idt.py"),
+                        str(Path(__file__).resolve().parent / "nuke_apply_idt.py"),
                         str(self.chj2_ocioz_path),
                         "ACEScg",
                         "ACEScg",
