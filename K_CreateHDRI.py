@@ -45,7 +45,7 @@ import qdarktheme
 # Import shared utilities
 from create_hdri_core import (
     Config, setup_logging, run_command, process_with_libraw,
-    run_exiftool, run_ptgui_stitch
+    run_exiftool, run_ptgui_stitch, build_output_basename
 )
 from create_hdri_darktable import process_with_darktable
 import logging
@@ -53,7 +53,7 @@ import re
 
 
 class WorkerThread(QThread):
-    """Worker thread for processing RAW files without blocking the UI."""
+    """Worker thread for processing files without blocking the UI."""
     progress_update = Signal(str)
     warning_popup = Signal(str)
     finished = Signal(bool, str)
@@ -64,10 +64,12 @@ class WorkerThread(QThread):
         input_dir,
         workflow,
         nuke_exe,
-        color_name,
         color_suffix=None,
-        ptgui_enabled=False,
+        stitch_engine=None,
         ptgui_template_path=None,
+        run_step1=True,
+        run_step2=False,
+        run_step3=False,
         *,
         chj2_mode=False,
         chj2_ocioz_path=None,
@@ -77,14 +79,43 @@ class WorkerThread(QThread):
         self.dng_dir = Path(input_dir)
         self.workflow = workflow
         self.nuke_exe = nuke_exe
-        self.color_name = color_name
         self.color_suffix = color_suffix
-        self.ptgui_enabled = ptgui_enabled
+        self.stitch_engine = stitch_engine or "ptgui"
         self.ptgui_template_path = Path(ptgui_template_path) if ptgui_template_path else None
+        self.run_step1 = run_step1
+        self.run_step2 = run_step2
+        self.run_step3 = run_step3
         self.chj2_mode = chj2_mode
         self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
         self._abort = False
         self._template_warning_shown = False
+        self._darktable_unc_warning_shown = False
+
+    def request_abort(self):
+        self._abort = True
+
+    def is_aborted(self):
+        return self._abort
+
+    def _check_abort(self):
+        if self._abort:
+            raise InterruptedError("Cancelled by user")
+
+    def _emit_file_preview(self, title, files, *, limit=20):
+        self.safe_emit(self.progress_update, f"{title}: {len(files)}")
+        if not files:
+            return
+        base_dir = self.dng_dir
+        for file_path in files[:limit]:
+            try:
+                rel = file_path.relative_to(base_dir)
+                label = str(rel)
+            except Exception:
+                label = str(file_path)
+            self.safe_emit(self.progress_update, f"  - {label}")
+        remain = len(files) - limit
+        if remain > 0:
+            self.safe_emit(self.progress_update, f"  ... 他 {remain} 件")
 
     def safe_emit(self, signal, *args):
         """Emit signal with small delay to avoid overwhelming Qt event loop."""
@@ -92,6 +123,12 @@ class WorkerThread(QThread):
             signal.emit(*args)
             import time
             time.sleep(0.01)  # 10ms delay between signals
+
+    def _emit_darktable_unc_warning_once(self, message):
+        if self._darktable_unc_warning_shown:
+            return
+        self.safe_emit(self.warning_popup, message)
+        self._darktable_unc_warning_shown = True
 
     def _detect_camera_model(self, raw_path):
         try:
@@ -203,6 +240,20 @@ class WorkerThread(QThread):
 
         return True
 
+    def _find_existing_tiff(self, raw_path):
+        export_dir = raw_path.parent / "K_CreateHDRI_exported"
+        base = build_output_basename(raw_path, self.color_suffix)
+        candidates = [
+            export_dir / f"{base}.tiff",
+            export_dir / f"{base}.tif",
+            export_dir / f"{raw_path.stem}.tiff",
+            export_dir / f"{raw_path.stem}.tif",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate, export_dir
+        return None, export_dir
+
     def run(self):
         """Execute the HDRI creation process."""
         try:
@@ -210,59 +261,97 @@ class WorkerThread(QThread):
             import time
             time.sleep(0.1)
 
-            # Find RAW files
-            self.safe_emit(self.progress_update, f"RAWファイル検索: {self.dng_dir}")
+            # Scan input files from the shared input folder
+            self.safe_emit(self.progress_update, f"入力フォルダ: {self.dng_dir}")
+            self._check_abort()
             raw_exts = {".dng", ".raf", ".arw"}
             raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts]
+            tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff")]
+            allow_direct_step3 = self.run_step3 and not (self.run_step1 or self.run_step2)
+
+            self._emit_file_preview("RAW候補", sorted(raw_files))
+            self._emit_file_preview("TIFF候補", sorted(tiff_files))
 
             if not raw_files:
-                self.safe_emit(self.finished, False, f"No RAW files found in: {self.dng_dir}")
-                return
+                if allow_direct_step3:
+                    self.safe_emit(self.progress_update, f"RAW未検出。Step 3 を入力フォルダ直下のTIFFで処理します: {self.dng_dir}")
+                else:
+                    self.safe_emit(self.finished, False, f"Step 1/2 用のRAWが見つかりません: {self.dng_dir}")
+                    return
 
-            self.safe_emit(self.progress_update, f"RAWファイル数: {len(raw_files)}")
+            self.safe_emit(self.progress_update, f"RAWファイル数（Step1/2用）: {len(raw_files)}")
 
-            # Stage 1: RAW -> TIFF (all)
-            self.progress_update.emit("\nStep 1/3: 現像（RAW→TIFF）開始")
             processed_dirs = {}
             raw_items = []
-
-            for i, raw_path in enumerate(raw_files, 1):
-                directory = raw_path.parent
-                export_dir = directory / "K_CreateHDRI_exported"
-                export_dir.mkdir(exist_ok=True)
-
-                self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
-
-                if self.chj2_mode or self.workflow != "darktable":
-                    final_tiff = process_with_libraw(
-                        self.config,
-                        raw_path,
-                        export_dir,
-                        self.color_suffix,
-                        chj2_mode=self.chj2_mode,
-                    )
-                else:
-                    final_tiff = process_with_darktable(
-                        self.config,
-                        raw_path,
-                        export_dir,
-                        color_suffix=self.color_suffix,
-                    )
-
-                if not final_tiff:
-                    self.progress_update.emit(f"⚠ Failed to convert: {raw_path.name}")
-                    continue
-
-                processed_dirs[directory] = export_dir
-                raw_items.append((raw_path, final_tiff, export_dir))
-                self.progress_update.emit(f"✓ TIFF作成: {raw_path.name}")
-
-            if not raw_items:
-                self.finished.emit(False, "No files were processed successfully.")
+            direct_step3_tiffs = []
+            if not (self.run_step1 or self.run_step2 or self.run_step3):
+                self.finished.emit(False, "実行ステップが選択されていません。")
                 return
 
+            if self.run_step1:
+                # Stage 1: RAW -> TIFF
+                self.progress_update.emit("\nStep 1/3: 現像（RAW→TIFF）開始")
+                for i, raw_path in enumerate(raw_files, 1):
+                    self._check_abort()
+                    directory = raw_path.parent
+                    export_dir = directory / "K_CreateHDRI_exported"
+                    export_dir.mkdir(exist_ok=True)
+
+                    self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
+
+                    if self.chj2_mode or self.workflow != "darktable":
+                        final_tiff = process_with_libraw(
+                            self.config,
+                            raw_path,
+                            export_dir,
+                            self.color_suffix,
+                            chj2_mode=self.chj2_mode,
+                            should_abort=self.is_aborted,
+                        )
+                    else:
+                        final_tiff = process_with_darktable(
+                            self.config,
+                            raw_path,
+                            export_dir,
+                            color_suffix=self.color_suffix,
+                            should_abort=self.is_aborted,
+                            warn_callback=self._emit_darktable_unc_warning_once,
+                        )
+
+                    if not final_tiff:
+                        self.progress_update.emit(f"⚠ Failed to convert: {raw_path.name}")
+                        continue
+
+                    processed_dirs[directory] = export_dir
+                    raw_items.append((raw_path, final_tiff, export_dir))
+                    self.progress_update.emit(f"✓ TIFF作成: {raw_path.name}")
+            elif self.run_step2 or self.run_step3:
+                self.progress_update.emit("\nTIFFを検索中...")
+                for raw_path in raw_files:
+                    self._check_abort()
+                    tiff_path, export_dir = self._find_existing_tiff(raw_path)
+                    if not tiff_path:
+                        continue
+                    processed_dirs[raw_path.parent] = export_dir
+                    raw_items.append((raw_path, tiff_path, export_dir))
+
+            if not raw_items:
+                if allow_direct_step3:
+                    processed_dirs[self.dng_dir] = self.dng_dir
+                    direct_step3_tiffs = sorted(
+                        [f for f in tiff_files if "_acescg" not in f.name.lower()],
+                        key=lambda p: p.name,
+                    )
+                    if not direct_step3_tiffs:
+                        self.finished.emit(False, "Step 3 用の TIFF が見つかりません。入力フォルダを確認してください。")
+                        return
+                else:
+                    self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
+                    return
+
             # Stage 2: IDT (optional) + EXIF copy
-            if self.chj2_mode:
+            if self.run_step2 and self.chj2_mode:
+                self._check_abort()
                 if not self.chj2_ocioz_path or not self.chj2_ocioz_path.is_file():
                     self.finished.emit(False, "CHJ2 mode enabled but OCIOZ path is not set/valid")
                     return
@@ -287,6 +376,7 @@ class WorkerThread(QThread):
                 nuke_triplets = []
                 acescg_outputs = []
                 for i, (raw_path, tiff_path, export_dir) in enumerate(raw_items, 1):
+                    self._check_abort()
                     model = self._detect_camera_model(raw_path)
                     self.progress_update.emit(f"[{i}/{len(raw_items)}] 検出カメラ: {model} / ファイル: {raw_path.name}")
 
@@ -316,7 +406,15 @@ class WorkerThread(QThread):
                         "ACEScg",
                         *nuke_triplets,
                     ]
-                    ok = run_command(nuke_cmd, "Nuke(IDT→ACEScg EXR)", capture_output=False, isolate_qt=True)
+                    ok = run_command(
+                        nuke_cmd,
+                        "Nuke(IDT→ACEScg EXR)",
+                        capture_output=False,
+                        isolate_qt=True,
+                        should_abort=self.is_aborted,
+                    )
+                    if self.is_aborted():
+                        raise InterruptedError("Cancelled by user")
                     if ok:
                         for raw_path, acescg_exr in acescg_outputs:
                             if acescg_exr.exists():
@@ -324,16 +422,23 @@ class WorkerThread(QThread):
                             else:
                                 self.progress_update.emit(f"⚠ IDT出力なし: {acescg_exr.name}")
                     else:
+                        if self.is_aborted():
+                            raise InterruptedError("Cancelled by user")
                         self.progress_update.emit("⚠ Nuke IDT が失敗しました。")
-            else:
+            elif self.run_step2:
                 self.progress_update.emit("\nStep 2/3: メタデータ反映")
                 for i, (raw_path, tiff_path, _export_dir) in enumerate(raw_items, 1):
+                    self._check_abort()
                     self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {tiff_path.name}")
                     run_exiftool(self.config, raw_path, tiff_path)
                     self.progress_update.emit(f"✓ Completed: {raw_path.name}")
 
-            # Optional PTGui stitch (LibRaw/CHJ2 only)
-            if self.ptgui_enabled and (self.workflow == "libraw" or self.chj2_mode):
+            stitch_output_label = None
+            if self.run_step3 and self.stitch_engine == "ptgui":
+                if (self.run_step1 or self.run_step2) and not (self.workflow == "libraw" or self.chj2_mode):
+                    self.finished.emit(False, "PTGuiスティッチは LibRaw/CHJ2 ワークフローで実行してください。")
+                    return
+                self._check_abort()
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
@@ -342,8 +447,11 @@ class WorkerThread(QThread):
                     cam_model = self._detect_camera_model(raw_path)
                     if cam_model:
                         ptgui_camera_models.setdefault(export_dir, set()).add(cam_model)
+                if direct_step3_tiffs:
+                    ptgui_inputs[self.dng_dir] = direct_step3_tiffs
 
                 for export_dir, inputs in ptgui_inputs.items():
+                    self._check_abort()
                     inputs_sorted = sorted(inputs, key=lambda p: Path(p).name)
                     self.progress_update.emit(f"PTGui: {export_dir}")
                     camera_models = ptgui_camera_models.get(export_dir, set())
@@ -370,55 +478,56 @@ class WorkerThread(QThread):
                         inputs_sorted,
                         output_ext="exr",
                         project_template=template_path,
+                        should_abort=self.is_aborted,
                     ):
+                        if self.is_aborted():
+                            raise InterruptedError("Cancelled by user")
                         self.finished.emit(False, f"PTGui stitch failed: {export_dir}")
                         return
                 self.progress_update.emit("✓ PTGui スティッチ完了")
-
-            if self.chj2_mode:
-                self.progress_update.emit("\n✓ CHJ2 処理完了（Step 1-3）")
-                export_folders_str = [str(p) for p in processed_dirs.values()]
-                output_lines = [
-                    "出力:",
-                    "  - Raw TIFF",
-                    "  - ACEScg EXR (IDT適用済み)",
+                stitch_output_label = "PTGui スティッチ"
+            elif self.run_step3 and self.stitch_engine == "nuke":
+                self._check_abort()
+                self.progress_update.emit("\nStep 3/3: Nuke スティッチ開始")
+                nuke_cmd = [
+                    self.nuke_exe, "-t", self.config.nuke_script,
+                    str(self.dng_dir), self.config.nuke_file
                 ]
-                if self.ptgui_enabled:
-                    output_lines.append("  - PTGui スティッチ")
-                result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
-                self.finished.emit(True, result_msg)
-                return
+                if not run_command(nuke_cmd, "Nuke(Stitch)", capture_output=True, isolate_qt=True, should_abort=self.is_aborted):
+                    if self.is_aborted():
+                        raise InterruptedError("Cancelled by user")
+                    self.finished.emit(False, "Nuke stitch failed. Check logs for details.")
+                    return
+                self.progress_update.emit("✓ Nuke スティッチ完了")
+                stitch_output_label = "Nuke スティッチ (STMap/THETA)"
 
-            if self.workflow == "libraw":
-                self.progress_update.emit("\n✓ LibRaw TIFF 変換完了")
-                export_folders_str = [str(p) for p in processed_dirs.values()]
-                self.progress_update.emit("出力フォルダ:\n" + "\n".join(export_folders_str))
-                output_lines = [
-                    "出力:",
-                    "  - Raw TIFF",
-                ]
-                if self.ptgui_enabled:
-                    output_lines.append("  - PTGui スティッチ")
-                result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
-                self.finished.emit(True, result_msg)
-                return
-
-            # Merge in Nuke
-            self.progress_update.emit("\nStarting Nuke merge process...")
             export_folders_str = [str(p) for p in processed_dirs.values()]
-            nuke_cmd = [
-                self.nuke_exe, "-t", self.config.nuke_script,
-                *export_folders_str, self.config.nuke_file, self.color_name
-            ]
+            completed_steps = []
+            if self.run_step1:
+                completed_steps.append("Step 1: 現像")
+            if self.run_step2:
+                completed_steps.append("Step 2: IDT/メタデータ")
+            if self.run_step3:
+                if self.stitch_engine == "nuke":
+                    completed_steps.append("Step 3: Nuke スティッチ")
+                else:
+                    completed_steps.append("Step 3: PTGui スティッチ")
 
-            if not run_command(nuke_cmd, "Nuke", capture_output=False, isolate_qt=True):
-                self.finished.emit(False, "Nuke merge failed. Check logs for details.")
-                return
+            output_lines = ["実行ステップ:"] + [f"  - {step}" for step in completed_steps]
+            output_lines.append("出力:")
+            if self.run_step1:
+                output_lines.append("  - Raw TIFF")
+            if self.run_step2 and self.chj2_mode:
+                output_lines.append("  - ACEScg EXR (IDT適用済み)")
+            if stitch_output_label:
+                output_lines.append(f"  - {stitch_output_label}")
 
-            self.progress_update.emit("\n✓ HDRI creation completed successfully!")
-            result_msg = f"Export folders:\n" + "\n".join(export_folders_str)
+            self.progress_update.emit("\n✓ 処理完了")
+            result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
             self.finished.emit(True, result_msg)
 
+        except InterruptedError:
+            self.finished.emit(False, "キャンセルされました。")
         except Exception as e:
             self.finished.emit(False, f"Error: {str(e)}")
 
@@ -463,8 +572,10 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.No:
                 event.ignore()
                 return
-            self.worker.terminate()
-            self.worker.wait()
+            self.worker.request_abort()
+            if not self.worker.wait(3000):
+                self.worker.terminate()
+                self.worker.wait(1000)
         event.accept()
 
     @staticmethod
@@ -487,7 +598,7 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         """Initialize the user interface."""
-        self.setWindowTitle(f"HDRI作成ツール (PySide{PYSIDE_VERSION})")
+        self.setWindowTitle(f"K_CreateHDRI")
         self.setMinimumSize(800, 600)
 
         # Central widget
@@ -496,10 +607,10 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central_widget)
 
         # Input Directory Selection
-        dir_group = QGroupBox("入力フォルダ（Camera Raw）")
+        dir_group = QGroupBox("入力フォルダ（全ステップ共通）")
         dir_layout = QHBoxLayout()
         self.dir_input = QLineEdit()
-        self.dir_input.setPlaceholderText("RAW（DNG/RAF/ARW）を含むフォルダを選択…")
+        self.dir_input.setPlaceholderText("処理対象フォルダを選択（Step1: RAW / Step2-3: EXR、TIFFも可）…")
         dir_browse_btn = QPushButton("参照…")
         dir_browse_btn.clicked.connect(self.browse_directory)
         dir_layout.addWidget(self.dir_input)
@@ -508,7 +619,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(dir_group)
 
         # Show Preset
-        preset_group = QGroupBox("Show Preset")
+        preset_group = QGroupBox("Show プリセット")
         preset_layout = QVBoxLayout()
         self.show_preset_combo = QComboBox()
         self.show_preset_combo.addItem("None", "none")
@@ -519,8 +630,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(preset_group)
 
         # Step 1: Develop
-        workflow_group = QGroupBox("Step 1: 現像")
+        self.workflow_group = QGroupBox("Step 1: 現像")
         workflow_layout = QVBoxLayout()
+        self.step1_only_checkbox = self._create_step_toggle("develop")
+        workflow_layout.addWidget(self.step1_only_checkbox)
         self.workflow_combo = QComboBox()
         self.workflow_combo.addItem("LibRaw（RAW→TIFF）", "libraw")
         if self.config.platform == "win32":
@@ -530,12 +643,14 @@ class MainWindow(QMainWindow):
             )
         self.workflow_combo.currentIndexChanged.connect(self.on_workflow_changed)
         workflow_layout.addWidget(self.workflow_combo)
-        workflow_group.setLayout(workflow_layout)
-        layout.addWidget(workflow_group)
+        self.workflow_group.setLayout(workflow_layout)
+        layout.addWidget(self.workflow_group)
 
         # Step 2: IDT
-        ocio_group = QGroupBox("Step 2: IDTを適用（任意）")
+        self.ocio_group = QGroupBox("Step 2: IDTを適用")
         ocio_layout_v = QVBoxLayout()
+        self.step2_only_checkbox = self._create_step_toggle("idt")
+        ocio_layout_v.addWidget(self.step2_only_checkbox)
 
         nuke_label = QLabel("Nuke バージョン")
         ocio_layout_v.addWidget(nuke_label)
@@ -556,19 +671,24 @@ class MainWindow(QMainWindow):
         # Show/hide label based on checkbox state
         self.chj2_checkbox.toggled.connect(self.ocio_display_label.setVisible)
 
-        ocio_group.setLayout(ocio_layout_v)
-        layout.addWidget(ocio_group)
+        self.ocio_group.setLayout(ocio_layout_v)
+        layout.addWidget(self.ocio_group)
 
         # Step 3: Stitch
-        ptgui_group = QGroupBox("Step 3: スティッチ（任意）")
+        self.ptgui_group = QGroupBox("Step 3: スティッチ")
         ptgui_layout = QVBoxLayout()
-        self.ptgui_checkbox = QCheckBox("PTGuiでスティッチ")
-        self.ptgui_license_note = QLabel("※ PTGuiのライセンスが必要です。")
-        self.ptgui_license_note.setWordWrap(True)
-        ptgui_layout.addWidget(self.ptgui_checkbox)
-        ptgui_layout.addWidget(self.ptgui_license_note)
-        ptgui_group.setLayout(ptgui_layout)
-        layout.addWidget(ptgui_group)
+        self.step3_only_checkbox = self._create_step_toggle("stitch")
+        ptgui_layout.addWidget(self.step3_only_checkbox)
+        self.stitch_engine_combo = QComboBox()
+        self.stitch_engine_combo.addItem("PTGui", "ptgui")
+        self.stitch_engine_combo.addItem("Nuke", "nuke")
+        self.stitch_engine_combo.currentIndexChanged.connect(self.on_stitch_engine_changed)
+        ptgui_layout.addWidget(self.stitch_engine_combo)
+        self.stitch_note_label = QLabel("")
+        self.stitch_note_label.setWordWrap(True)
+        ptgui_layout.addWidget(self.stitch_note_label)
+        self.ptgui_group.setLayout(ptgui_layout)
+        layout.addWidget(self.ptgui_group)
 
         # Store OCIO path
         self.ocioz_path = self.show_ocioz_path
@@ -594,17 +714,26 @@ class MainWindow(QMainWindow):
         button_layout = QHBoxLayout()
         self.start_btn = QPushButton("処理開始")
         self.start_btn.clicked.connect(self.start_processing)
+        self.cancel_btn = QPushButton("キャンセル")
+        self.cancel_btn.clicked.connect(self.cancel_processing)
+        self.cancel_btn.setEnabled(False)
         self.clear_btn = QPushButton("ログクリア")
         self.clear_btn.clicked.connect(self.log_text.clear)
         button_layout.addStretch()
         button_layout.addWidget(self.start_btn)
+        button_layout.addWidget(self.cancel_btn)
         button_layout.addWidget(self.clear_btn)
         layout.addLayout(button_layout)
+        self.step1_only_checkbox.setChecked(True)
+        self.step2_only_checkbox.setChecked(False)
+        self.step3_only_checkbox.setChecked(False)
+        self.on_stitch_engine_changed()
+        self.update_step_sections_enabled()
 
     def browse_directory(self):
         """Open directory browser dialog."""
         directory = QFileDialog.getExistingDirectory(
-            self, "Select DNG Directory", str(Path.home())
+            self, "Select Input Folder", str(Path.home())
         )
         if directory:
             self.dir_input.setText(directory)
@@ -613,9 +742,12 @@ class MainWindow(QMainWindow):
         preset = self.show_preset_combo.currentData()
         if preset == "none":
             # Reset form controls to default state.
+            self.step1_only_checkbox.setChecked(True)
+            self.step2_only_checkbox.setChecked(False)
+            self.step3_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
             self.chj2_checkbox.setChecked(False)
-            self.ptgui_checkbox.setChecked(False)
+            self.stitch_engine_combo.setCurrentIndex(0)
 
             default_nuke_index = 0
             for idx in range(self.nuke_combo.count()):
@@ -634,9 +766,12 @@ class MainWindow(QMainWindow):
         if preset != "chj2":
             return
 
+        self.step1_only_checkbox.setChecked(True)
+        self.step2_only_checkbox.setChecked(True)
+        self.step3_only_checkbox.setChecked(True)
         self.workflow_combo.setCurrentIndex(0)  # LibRaw
         self.chj2_checkbox.setChecked(True)
-        self.ptgui_checkbox.setChecked(True)
+        self.stitch_engine_combo.setCurrentIndex(0)
 
         # Prefer Nuke 16.x if available.
         nuke16_index = -1
@@ -666,7 +801,7 @@ class MainWindow(QMainWindow):
             )
 
     def on_worker_warning_popup(self, message):
-        QMessageBox.warning(self, "PTGui テンプレート", message)
+        QMessageBox.warning(self, "警告", message)
 
 
     def populate_nuke_versions(self):
@@ -697,6 +832,82 @@ class MainWindow(QMainWindow):
             if not ok:
                 QMessageBox.warning(self, "Darktable Validation Failed", message)
                 self.workflow_combo.setCurrentIndex(0)  # Reset to LibRaw
+                return
+            # Darktable and IDT cannot coexist.
+            if self.step2_only_checkbox.isChecked():
+                self.step2_only_checkbox.setChecked(False)
+            self.chj2_checkbox.setChecked(False)
+        self.update_step_sections_enabled()
+
+    def on_stitch_engine_changed(self):
+        engine = self.stitch_engine_combo.currentData()
+        if engine == "nuke":
+            self.stitch_note_label.setText("※ Nuke スティッチは STMap ベースで、現在は THETA 素材のみ対応です。")
+        else:
+            self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
+
+    def _create_step_toggle(self, step_name):
+        button = QPushButton("OFF")
+        button.setCheckable(True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._set_step_toggle_visual(button, False)
+        button.toggled.connect(
+            lambda checked, name=step_name, btn=button: self._on_step_toggle_toggled(name, btn, checked)
+        )
+        return button
+
+    def _on_step_toggle_toggled(self, step_name, button, checked):
+        self._set_step_toggle_visual(button, checked)
+        self.on_step_toggled(step_name, checked)
+
+    @staticmethod
+    def _set_step_toggle_visual(button, checked):
+        if checked:
+            button.setText("ON")
+            button.setStyleSheet(
+                "QPushButton {"
+                "border: 1px solid #2e7d32;"
+                "border-radius: 12px;"
+                "padding: 3px 12px;"
+                "font-weight: 600;"
+                "background-color: #2e7d32;"
+                "color: white;"
+                "}"
+            )
+        else:
+            button.setText("OFF")
+            button.setStyleSheet(
+                "QPushButton {"
+                "border: 1px solid #666666;"
+                "border-radius: 12px;"
+                "padding: 3px 12px;"
+                "font-weight: 600;"
+                "background-color: #3a3a3a;"
+                "color: #cfcfcf;"
+                "}"
+            )
+
+    def get_step_flags(self):
+        return (
+            self.step1_only_checkbox.isChecked(),
+            self.step2_only_checkbox.isChecked(),
+            self.step3_only_checkbox.isChecked(),
+        )
+
+    def on_step_toggled(self, _step_name, _checked):
+        self.update_step_sections_enabled()
+
+    def update_step_sections_enabled(self):
+        run_step1, run_step2, run_step3 = self.get_step_flags()
+        darktable_selected = self.workflow_combo.currentData() == "darktable"
+        self.workflow_combo.setEnabled(run_step1)
+        self.step2_only_checkbox.setEnabled(not darktable_selected)
+        step2_enabled = run_step2 and (not darktable_selected)
+        self.nuke_combo.setEnabled(step2_enabled)
+        self.chj2_checkbox.setEnabled(step2_enabled)
+        self.ocio_display_label.setEnabled(step2_enabled)
+        self.stitch_engine_combo.setEnabled(run_step3)
+        self.stitch_note_label.setEnabled(run_step3)
 
     def start_processing(self):
         """Start the HDRI creation process."""
@@ -705,8 +916,9 @@ class MainWindow(QMainWindow):
             logging.getLogger().removeHandler(self.log_handler)
 
         workflow = self.workflow_combo.currentData()
-        ptgui_enabled = self.ptgui_checkbox.isChecked()
-        apply_ocio = self.chj2_checkbox.isChecked()
+        run_step1, run_step2, run_step3 = self.get_step_flags()
+        stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
+        apply_ocio = run_step2 and self.chj2_checkbox.isChecked()
         ocioz_path = self.ocioz_path if apply_ocio else None
         dng_dir = self.dir_input.text().strip()
         process_input_dir = dng_dir
@@ -720,12 +932,28 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if not (run_step1 or run_step2 or run_step3):
+            QMessageBox.warning(
+                self, "実行ステップ未選択",
+                "少なくとも1つのステップを ON にしてください。"
+            )
+            return
+
         nuke_exe = self.nuke_combo.currentData()
 
-        # CHJ2はLibRaw固定
-        if apply_ocio and workflow == "darktable":
-            workflow = "libraw"
-            self.workflow_combo.setCurrentIndex(0)
+        # Darktable and IDT cannot coexist.
+        if workflow == "darktable" and run_step2:
+            run_step2 = False
+            apply_ocio = False
+            self.step2_only_checkbox.setChecked(False)
+            self.chj2_checkbox.setChecked(False)
+            if not (run_step1 or run_step2 or run_step3):
+                QMessageBox.warning(
+                    self,
+                    "実行ステップ未選択",
+                    "Darktable では IDT は無効です。少なくとも1つのステップを ON にしてください。",
+                )
+                return
 
         # Force Nuke for CHJ2 IDT until OCIO CLI/pyocio are validated
         pref = "nuke"
@@ -760,7 +988,7 @@ class MainWindow(QMainWindow):
         else:
             idt_requires_nuke = not (ocioconvert_path or has_pyocio)
 
-        needs_nuke = workflow == "darktable" or (apply_ocio and idt_requires_nuke)
+        needs_nuke = (run_step2 and apply_ocio and idt_requires_nuke) or (run_step3 and stitch_engine == "nuke")
         if needs_nuke and not nuke_exe:
             QMessageBox.warning(
                 self, "Nuke未検出",
@@ -774,53 +1002,62 @@ class MainWindow(QMainWindow):
             if not ok:
                 QMessageBox.critical(self, "Darktable Error", message)
                 return
-            color_name = "Rec2020"
             color_suffix = self.config.darktable_icc.stem if (not apply_ocio and self.config.darktable_icc) else None
         else:
-            color_name = "raw"
             color_suffix = "raw"
 
-        if ptgui_enabled and workflow == "darktable":
-            QMessageBox.warning(
-                self,
-                "PTGui",
-                "PTGui スティッチは IDT 適用後（LibRaw/CHJ2）のみ対応です。Darktable はスキップします。",
-            )
-            ptgui_enabled = False
-
-        if ptgui_enabled:
+        if run_step3 and stitch_engine == "ptgui":
+            if run_step1 and workflow == "darktable" and not apply_ocio:
+                QMessageBox.warning(
+                    self,
+                    "Step 3 実行不可",
+                    "PTGui スティッチは LibRaw/CHJ2 ワークフローで実行してください。",
+                )
+                return
             ok, message = self.config.validate_ptgui()
             if not ok:
                 QMessageBox.warning(self, "PTGui 未検出", message)
-                ptgui_enabled = False
+                return
 
         # Warn if exiftool is missing (non-fatal)
-        exiftool_warning = None
-        if isinstance(self.config.exiftool, Path):
-            if not self.config.exiftool.is_file():
-                exiftool_warning = (
-                    "exiftool が見つかりません。\n"
-                    f"{self.config.exiftool}\n\n"
-                    "EXIF コピーはスキップされます。"
-                )
-        else:
-            if not shutil.which(str(self.config.exiftool)):
-                exiftool_warning = (
-                    "exiftool が PATH にありません。\n"
-                    f"{self.config.exiftool}\n\n"
-                    "EXIF コピーはスキップされます。"
-                )
-        if exiftool_warning:
-            QMessageBox.warning(self, "exiftool未検出", exiftool_warning)
+        if run_step2:
+            exiftool_warning = None
+            if isinstance(self.config.exiftool, Path):
+                if not self.config.exiftool.is_file():
+                    exiftool_warning = (
+                        "exiftool が見つかりません。\n"
+                        f"{self.config.exiftool}\n\n"
+                        "EXIF コピーはスキップされます。"
+                    )
+            else:
+                if not shutil.which(str(self.config.exiftool)):
+                    exiftool_warning = (
+                        "exiftool が PATH にありません。\n"
+                        f"{self.config.exiftool}\n\n"
+                        "EXIF コピーはスキップされます。"
+                    )
+            if exiftool_warning:
+                QMessageBox.warning(self, "exiftool未検出", exiftool_warning)
 
         # Disable UI during processing
         self.start_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # Indeterminate progress
         self.log_text.clear()
-        self.log_text.append("HDRI作成処理を開始します...\n")
+        step_labels = []
+        if run_step1:
+            step_labels.append("Step1 現像")
+        if run_step2:
+            step_labels.append("Step2 IDT")
+        if run_step3:
+            engine_label = "PTGui" if stitch_engine == "ptgui" else "Nuke"
+            step_labels.append(f"Step3 スティッチ({engine_label})")
+        self.log_text.append("処理を開始します")
+        self.log_text.append(f"入力フォルダ: {process_input_dir}")
+        self.log_text.append(f"実行ステップ: {', '.join(step_labels)}\n")
 
-        if apply_ocio and ocioz_path:
+        if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
                 QMessageBox.critical(
                     self,
@@ -845,10 +1082,12 @@ class MainWindow(QMainWindow):
             process_input_dir,
             workflow,
             nuke_exe,
-            color_name,
             color_suffix,
-            ptgui_enabled=ptgui_enabled,
+            stitch_engine=stitch_engine,
             ptgui_template_path=self.ptgui_xe5_template_path,
+            run_step1=run_step1,
+            run_step2=run_step2,
+            run_step3=run_step3,
             chj2_mode=apply_ocio,
             chj2_ocioz_path=ocioz_path,
         )
@@ -856,6 +1095,13 @@ class MainWindow(QMainWindow):
         self.worker.warning_popup.connect(self.on_worker_warning_popup)
         self.worker.finished.connect(self.processing_finished)
         self.worker.start()
+
+    def cancel_processing(self):
+        if not self.worker or not self.worker.isRunning():
+            return
+        self.log_text.append("キャンセル要求を送信しました...")
+        self.cancel_btn.setEnabled(False)
+        self.worker.request_abort()
 
     @staticmethod
     def _parse_nuke_version(nuke_exe):
@@ -880,6 +1126,7 @@ class MainWindow(QMainWindow):
 
         self.progress_bar.setVisible(False)
         self.start_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
 
         # Log completion instead of showing modal dialog
         if success:

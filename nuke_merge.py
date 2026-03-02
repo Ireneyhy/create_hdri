@@ -33,27 +33,6 @@ def remap_paths():
     if nodes_updated == 0:
         print("[WARNING] No Read node paths were updated.")
 
-def map_colorspace(color_choice):
-    """Maps color choice number to Nuke OCIO colorspace name"""
-    colorspace_map = {
-        "raw": "Utility - Raw",
-        "sRGB": "Utility - sRGB - Texture",
-        "Adobe": "Utility - Adobe RGB (1998) - Texture",
-        "Wide": "Utility - ProPhoto RGB - Texture",
-        "ProPhoto": "Utility - ProPhoto RGB - Texture",
-        "XYZ": "Utility - XYZ - Texture",
-        "ACES": "ACES - ACES2065-1",
-        "DCI-P3": "Utility - P3-D65 - Texture",
-        "Rec2020": "Utility - Rec.2020 - Camera"
-    }
-    nuke_colorspace = colorspace_map.get(color_choice)
-    if nuke_colorspace is None:
-        print(f"[WARNING] Invalid color choice: {color_choice}, defaulting to Rec.2020")
-        nuke_colorspace = "Utility - Rec.2020 - Camera"
-
-    print(f"[INFO] Mapping color choice {color_choice} to Nuke colorspace: {nuke_colorspace}")
-    return nuke_colorspace
-
 def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     """
     1. Gathers .tiff files in 'tiff_dir'.
@@ -148,13 +127,12 @@ def remove_sample_nodes():
             nuke.delete(node)
             print(f"[INFO] Deleted node: {node_name}")
 
-def process_directory(directory, nuke_file, libraw_colorspace):
+def process_directory(directory, nuke_file):
     """
     1. Opens the original Nuke script.
-    2. Sets the colorspace.
-    3. Connects .tiff files in 'directory'.
-    4. Renders the EXR output to the same folder.
-    5. Saves a new .nk file in 'directory'.
+    2. Connects .tiff files in 'directory'.
+    3. Renders the EXR output to the same folder.
+    4. Saves a new .nk file in 'directory'.
     """
     if not os.path.isdir(directory):
         print(f"[ERROR] {directory} is not a valid directory.")
@@ -162,11 +140,6 @@ def process_directory(directory, nuke_file, libraw_colorspace):
 
     print(f"[INFO] Opening Nuke script: {nuke_file}")
     nuke.scriptOpen(nuke_file)
-
-    nuke_colorspace = map_colorspace(libraw_colorspace)
-    print(f"[INFO] Setting colorspace to: {nuke_colorspace}")
-    root = nuke.root()
-    root['int16Lut'].setValue(nuke_colorspace)
 
     print("[INFO] Remapping paths based on the OS...")
     remap_paths()
@@ -191,21 +164,20 @@ def process_directory(directory, nuke_file, libraw_colorspace):
 def main():
     """
     Usage:
-      nuke -t nuke_merge.py <tiff_folder> <original.nk> <libraw_colorspace>
+      nuke -t nuke_merge.py <tiff_folder1> [<tiff_folder2> ...] <original.nk>
 
-    - <tiff_folder>: Folder containing .tiff files.
+    - <tiff_folderN>: Folder containing .tiff files.
     - <original.nk>: Your original Nuke script.
-    - <libraw_colorspace>: raw, sRGB, Adobe, Wide, ProPhoto, XYZ, ACES, DCI-P3, Rec2020
     """
-    if len(sys.argv) != 4:
-        print("Usage: nuke -t nuke_merge.py <tiff_folder> <original.nk> <libraw_colorspace>")
-        return
+    if len(sys.argv) < 3:
+        print("Usage: nuke -t nuke_merge.py <tiff_folder1> [<tiff_folder2> ...] <original.nk>")
+        raise SystemExit(2)
 
-    tiff_folder = sys.argv[1]
-    nuke_file = sys.argv[2]
-    libraw_colorspace = sys.argv[3]
+    tiff_folders = sys.argv[1:-1]
+    nuke_file = sys.argv[-1]
 
-    process_directory(tiff_folder, nuke_file, libraw_colorspace)
+    for tiff_folder in tiff_folders:
+        process_directory(tiff_folder, nuke_file)
     print("[INFO] Finished processing.")
 
 if __name__ == "__main__":

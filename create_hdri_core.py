@@ -6,6 +6,8 @@ import subprocess
 import re
 import logging
 import shutil
+import tempfile
+import time
 from pathlib import Path
 
 
@@ -74,7 +76,7 @@ class Config:
             self.darktable_icc = Path(
                 os.getenv(
                     "DARKTABLE_ICC",
-                    str(SCRIPT_DIR / "darktable/color/out/REC2020(Rec709 Gamma).icc"),
+                    str(SCRIPT_DIR / "data/darktable/color/out/REC2020(Rec709 Gamma).icc"),
                 )
             )
         elif self.platform == "linux":
@@ -89,7 +91,7 @@ class Config:
         """Initializes darktable style values (Windows only)."""
         style_value = "THETA_Z1_HDRI_IDT_REC2020_v2"
         style_path = Path(style_value)
-        default_style_file = SCRIPT_DIR / "darktable/THETA_Z1_HDRI_IDT_REC2020_v2.dtstyle"
+        default_style_file = SCRIPT_DIR / "data/darktable/THETA_Z1_HDRI_IDT_REC2020_v2.dtstyle"
         style_file_env = str(default_style_file)
 
         if style_path.suffix.lower() == ".dtstyle":
@@ -164,12 +166,13 @@ class Config:
         return nuke_paths
 
 
-def run_command(command_list, purpose="command", env=None, capture_output=True, isolate_qt=False):
+def run_command(command_list, purpose="command", env=None, capture_output=True, isolate_qt=False, should_abort=None):
     """Runs an external command and handles errors.
 
     Args:
         capture_output: If False, stdout/stderr go directly to console (avoids Qt conflicts)
         isolate_qt: If True, removes all Qt/GUI environment variables to prevent conflicts
+        should_abort: Optional callback returning True when cancellation is requested
     """
     try:
         logging.info(f"Running {purpose}: {' '.join(map(str, command_list))}")
@@ -186,28 +189,71 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
             # Force headless mode
             env['QT_QPA_PLATFORM'] = 'offscreen'
 
+        stdout = ""
+        stderr = ""
         if capture_output:
-            process = subprocess.run(
+            # Use temp files to avoid PIPE buffer deadlocks on verbose commands.
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout_fp, \
+                    tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_fp:
+                process = subprocess.Popen(
+                    command_list,
+                    stdout=stdout_fp,
+                    stderr=stderr_fp,
+                    text=True,
+                    encoding="utf-8",
+                    env=env,
+                )
+
+                while process.poll() is None:
+                    if should_abort and should_abort():
+                        logging.warning(f"{purpose} cancelled by user request.")
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                        return False
+                    time.sleep(0.1)
+
+                stdout_fp.seek(0)
+                stderr_fp.seek(0)
+                stdout = stdout_fp.read()
+                stderr = stderr_fp.read()
+        else:
+            process = subprocess.Popen(
                 command_list,
-                check=True,
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 env=env,
             )
-            if process.stdout:
-                logging.info(process.stdout)
-            if process.stderr:
-                logging.warning(process.stderr)
-        else:
-            # Don't capture - let output go directly to console/devnull
-            process = subprocess.run(
+            while process.poll() is None:
+                if should_abort and should_abort():
+                    logging.warning(f"{purpose} cancelled by user request.")
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    return False
+                time.sleep(0.1)
+
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(
+                process.returncode,
                 command_list,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
+                output=stdout,
+                stderr=stderr,
             )
+
+        if capture_output:
+            if stdout:
+                logging.info(stdout)
+            if stderr:
+                logging.warning(stderr)
         return True
     except FileNotFoundError:
         logging.error(f"Error: Command not found '{command_list[0]}'. Is it installed and in your PATH?")
@@ -215,10 +261,14 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
     except subprocess.CalledProcessError as e:
         logging.error(f"Error executing {purpose}.")
         logging.error(f"Return Code: {e.returncode}")
+        if e.stdout:
+            logging.error(f"{purpose} stdout:\n{e.stdout}")
+        if e.stderr:
+            logging.error(f"{purpose} stderr:\n{e.stderr}")
         return False
 
 
-def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project_template=None):
+def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project_template=None, should_abort=None):
     """Run PTGui stitch for a list of input images.
 
     Creates a .pts project inside export_dir and stitches without GUI.
@@ -258,6 +308,7 @@ def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project
                 "PTGui(template)",
                 capture_output=False,
                 isolate_qt=True,
+                should_abort=should_abort,
             )
             if not stitch_ok:
                 logging.warning(
@@ -268,7 +319,7 @@ def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project
 
     if not stitch_ok:
         cmd = cmd_base + cmd_tail
-        stitch_ok = run_command(cmd, "PTGui", capture_output=False, isolate_qt=True)
+        stitch_ok = run_command(cmd, "PTGui", capture_output=False, isolate_qt=True, should_abort=should_abort)
     return stitch_ok
 
 
@@ -428,7 +479,7 @@ def run_exiftool(config, source_file, target_file):
         return False
 
 
-def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2_mode=False):
+def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2_mode=False, should_abort=None):
     """Converts a camera RAW (DNG/RAF/ARW) to 16-bit TIFF using dcraw_emu (LibRaw).
 
     Current recipe (non-CHJ2 + CHJ2 placeholder):
@@ -467,7 +518,7 @@ def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2
         str(raw_path),
     ]
     purpose = "LibRaw(CHJ2)" if chj2_mode else "LibRaw"
-    if not run_command(dcraw_cmd, purpose):
+    if not run_command(dcraw_cmd, purpose, should_abort=should_abort):
         return None
 
     if out_tiff.exists():
