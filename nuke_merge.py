@@ -4,13 +4,60 @@ import os
 import re
 import platform
 
+def _parse_exposure_value(value):
+    """
+    Parses metadata values such as '-5', '-5.0', or rationals like '-5/1' into float.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    text = str(value).strip()
+    if not text:
+        return None
+    if "/" in text:
+        num, den = text.split("/", 1)
+        return float(num) / float(den)
+    return float(text)
+
+
+def _extract_exposure_bias(metadata):
+    """
+    Tries multiple likely exposure keys and returns (value, key_used) if found.
+    """
+    exact_candidates = [
+        "exif/2/ExposureBiasValue",
+        "exif/2/ExposureCompensation",
+        "exif/ExposureBiasValue",
+        "exif/ExposureCompensation",
+    ]
+
+    for key in exact_candidates:
+        if key in metadata:
+            try:
+                return _parse_exposure_value(metadata.get(key)), key
+            except Exception:
+                pass
+
+    for key in sorted(metadata.keys()):
+        key_l = key.lower()
+        if "exposurebiasvalue" in key_l or "exposurecompensation" in key_l:
+            try:
+                return _parse_exposure_value(metadata.get(key)), key
+            except Exception:
+                continue
+
+    return None, None
+
+
 def remap_paths():
     """
     Updates the paths for Read nodes dynamically based on the OS.
     """
     # Define base paths. The 'r' prefix is CRITICAL for the Windows path.
-    linux_base = "/mnt/tool"
-    windows_base = "//knas-02/tool"
+    linux_base = "/mnt/tools"
+    windows_base = "Y:/tools"
 
     system = platform.system()
     print(f"[INFO] Running on {system}. Remapping paths...")
@@ -22,16 +69,17 @@ def remap_paths():
     nodes_updated = 0
     for node in nuke.allNodes("Read"):
         original_path = node["file"].value()
-        
+
         # Check if the path needs remapping
         if original_path and path_to_find in original_path:
             new_path = original_path.replace(path_to_find, path_to_replace_with)
             node["file"].setValue(new_path)
             print(f"[INFO] Remapped '{node.name()}' file path to: {new_path}")
             nodes_updated += 1
-            
+
     if nodes_updated == 0:
         print("[WARNING] No Read node paths were updated.")
+
 
 def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     """
@@ -39,12 +87,13 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     2. Sorts them descending by numeric portion (largest => brightest).
     3. Creates Read nodes for each file and connects them to 'HDRI_Merge'.
     """
+    print(f"tiff dir {tiff_dir}")
+    
     tiff_files = [
         f for f in os.listdir(tiff_dir)
         if f.lower().endswith((".tif", ".tiff"))
     ]
-    # Ignore derived ACEScg TIFFs (keep raw TIFFs for merge)
-    tiff_files = [f for f in tiff_files if "_acescg" not in f.lower()]
+    tiff_files = [f for f in tiff_files]
     if not tiff_files:
         print(f"[WARNING] No .tiff files found in {tiff_dir}")
         return
@@ -54,22 +103,49 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
         filepath = os.path.join(tiff_dir, tiff_name).replace("\\", "/")
         read_node = nuke.createNode("Read", inpanel=False)
         read_node["file"].setValue(filepath)
-        
-        # Retrieve ExposureBiasValue metadata
+
+        # Retrieve and print all metadata first for debugging.
         try:
-            metadata = read_node.metadata()
-            # keys = metadata.keys()
-            # if metadata:
-            #     print(f"[DEBUG] Available metadata keys ({len(keys)}):")
-            #     for key in sorted(keys):
-            #         value = metadata[key]
-            #         print(f"[DEBUG]   {key}: {value}")
-            # else:
-            #     print("[DEBUG] No metadata found")
-            exposure_bias = float(metadata.get("exif/2/ExposureBiasValue", 0.0))
+            metadata = read_node.metadata() or {}
+            print(f"[DEBUG] {tiff_name}: metadata entries={len(metadata)}")
+            if metadata:
+                for key in sorted(metadata.keys()):
+                    print(f"[DEBUG]   {key}: {metadata.get(key)}")
+            else:
+                print(f"[DEBUG] {tiff_name}: metadata is empty")
+
+            # Retrieve exposure metadata with fallback keys.
+            exposure_value, exposure_key = _extract_exposure_bias(metadata)
+            print(exposure_value)
+
+            if exposure_value is None:
+                exposure_bias = 0.0
+                print(f"[DEBUG] {tiff_name}: no exposure bias key found. defaulting to 0.0")
+
+                # Print nearby keys to help diagnose reader/tag mapping
+                related_keys = [
+                    k for k in sorted(metadata.keys())
+                    if "ExposureBiasValue" in k or "ExposureCompensation" in k or "Exposure" in k
+                ]
+                if related_keys:
+                    print(f"[DEBUG] {tiff_name}: related metadata keys ({len(related_keys)}):")
+                    for key in related_keys[:20]:
+                        print(f"[DEBUG]   {key}: {metadata.get(key)}")
+                    if len(related_keys) > 20:
+                        print(f"[DEBUG]   ... {len(related_keys) - 20} more")
+                else:
+                    print(f"[DEBUG] {tiff_name}: no exposure-related metadata keys found")
+            else:
+                print(
+                    f"[DEBUG] {tiff_name}: using '{exposure_key}' value={exposure_value!r} "
+                    f"(type={type(exposure_value).__name__})"
+                )
+                exposure_bias = float(exposure_value)
+
         except Exception as e:
             exposure_bias = 0.0
-            print(f"[WARNING] Could not get ExposureBiasValue for {tiff_name}, using 0.0. Error: {e}")
+            print(f"[WARNING] Could not parse exposure for {tiff_name}, using 0.0. Error: {e}")
+
         read_nodes.append((exposure_bias, read_node))
         print(f"[DEBUG] {tiff_name} has ExposureBiasValue {exposure_bias}")
 
@@ -89,6 +165,7 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     for i, (exposure_bias, read_node) in enumerate(read_nodes):
         merge_node.setInput(i, read_node)
         print(f"[INFO] Connected {read_node['file'].value()} (ExposureBiasValue {exposure_bias}) to input {i}")
+
 
 def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write4"):
     """
@@ -116,6 +193,7 @@ def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write
     else:
         print(f"[WARNING] No node named '{png_write_node}' found; PNG render skipped.")
 
+
 def remove_sample_nodes():
     """
     Deletes specific sample Read nodes if they exist.
@@ -126,6 +204,7 @@ def remove_sample_nodes():
         if node:
             nuke.delete(node)
             print(f"[INFO] Deleted node: {node_name}")
+
 
 def process_directory(directory, nuke_file):
     """
@@ -138,47 +217,35 @@ def process_directory(directory, nuke_file):
         print(f"[ERROR] {directory} is not a valid directory.")
         return
 
-    print(f"[INFO] Opening Nuke script: {nuke_file}")
     nuke.scriptOpen(nuke_file)
+    print(f"[INFO] Opened script: {nuke_file}")
 
-    print("[INFO] Remapping paths based on the OS...")
+    # Update all Read node paths to match current OS environment
     remap_paths()
 
-    print(f"[INFO] Connecting TIFFs in: {directory}")
-    connect_tiffs_by_brightness(directory, "HDRI_Merge")
-
-    print("[INFO] Removing sample Read nodes...")
     remove_sample_nodes()
+    connect_tiffs_by_brightness(directory)
+    render_exr_and_png(directory)
 
-    print("[INFO] Rendering EXR and PNG outputs...")
-    render_exr_and_png(directory, "Write1", "Write4")
+    output_nk = os.path.join(directory, "autosave_hdr_merge.nk").replace("\\", "/")
+    nuke.scriptSaveAs(output_nk)
+    print(f"[INFO] Saved modified script as: {output_nk}")
 
-    base_name = os.path.basename(directory.rstrip("/"))
-    new_nk_name = f"{base_name}.nk"
-    new_nk_path = os.path.join(directory, new_nk_name).replace("\\", "/")
-    print(f"[INFO] Saving new Nuke script to: {new_nk_path}")
-    nuke.scriptSaveAs(new_nk_path)
-
-    nuke.scriptClear()
-
-def main():
-    """
-    Usage:
-      nuke -t nuke_merge.py <tiff_folder1> [<tiff_folder2> ...] <original.nk>
-
-    - <tiff_folderN>: Folder containing .tiff files.
-    - <original.nk>: Your original Nuke script.
-    """
-    if len(sys.argv) < 3:
-        print("Usage: nuke -t nuke_merge.py <tiff_folder1> [<tiff_folder2> ...] <original.nk>")
-        raise SystemExit(2)
-
-    tiff_folders = sys.argv[1:-1]
-    nuke_file = sys.argv[-1]
-
-    for tiff_folder in tiff_folders:
-        process_directory(tiff_folder, nuke_file)
-    print("[INFO] Finished processing.")
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) < 3:
+        print("Usage: nuke -t this_script.py <directory> <nuke_file>")
+        sys.exit(1)
+    
+    for k, v in os.environ.items():
+        if "OCIO" in k.upper():
+            print(f"{k} = {v}")
+    current_ocio = os.environ.get("OCIO")
+    if current_ocio is not None:
+        print(f"[INFO] Keeping OCIO environment variable for merge: {current_ocio}")
+    else:
+        print("[WARNING] OCIO environment variable is not set before merge.")
+
+    directory = sys.argv[1]
+    nuke_file = sys.argv[2]
+    process_directory(directory, nuke_file)

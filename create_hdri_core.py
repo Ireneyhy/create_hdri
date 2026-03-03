@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 # --- Global Configuration ---
-SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_DIR = Path(__file__).absolute().parent
 K_TOOLS_ROOT = Path(os.getenv("K_TOOLS_ROOT"))
 LOG_DIR = SCRIPT_DIR / "_logs"
 

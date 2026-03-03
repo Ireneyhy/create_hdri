@@ -67,6 +67,7 @@ class WorkerThread(QThread):
         color_suffix=None,
         stitch_engine=None,
         ptgui_template_path=None,
+        ptgui_template_override_path=None,
         run_step1=True,
         run_step2=False,
         run_step3=False,
@@ -82,6 +83,9 @@ class WorkerThread(QThread):
         self.color_suffix = color_suffix
         self.stitch_engine = stitch_engine or "ptgui"
         self.ptgui_template_path = Path(ptgui_template_path) if ptgui_template_path else None
+        self.ptgui_template_override_path = (
+            Path(ptgui_template_override_path) if ptgui_template_override_path else None
+        )
         self.run_step1 = run_step1
         self.run_step2 = run_step2
         self.run_step3 = run_step3
@@ -241,18 +245,42 @@ class WorkerThread(QThread):
         return True
 
     def _find_existing_tiff(self, raw_path):
-        export_dir = raw_path.parent / "K_CreateHDRI_exported"
-        base = build_output_basename(raw_path, self.color_suffix)
-        candidates = [
-            export_dir / f"{base}.tiff",
-            export_dir / f"{base}.tif",
-            export_dir / f"{raw_path.stem}.tiff",
-            export_dir / f"{raw_path.stem}.tif",
+        parent_dir = raw_path.parent
+        base_name = "K_CreateHDRI_exported"
+        export_dirs = [
+            p for p in parent_dir.iterdir()
+            if p.is_dir() and (p.name == base_name or p.name.startswith(f"{base_name}_"))
         ]
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate, export_dir
-        return None, export_dir
+        export_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if not export_dirs:
+            export_dirs = [parent_dir / base_name]
+
+        base = build_output_basename(raw_path, self.color_suffix)
+        for export_dir in export_dirs:
+            candidates = [
+                export_dir / f"{base}.tiff",
+                export_dir / f"{base}.tif",
+                export_dir / f"{raw_path.stem}.tiff",
+                export_dir / f"{raw_path.stem}.tif",
+            ]
+            for candidate in candidates:
+                if candidate.is_file():
+                    return candidate, export_dir
+        return None, export_dirs[0]
+
+    def _prepare_export_dir(self, directory):
+        base_dir = directory / "K_CreateHDRI_exported"
+        if not base_dir.exists():
+            base_dir.mkdir(exist_ok=False)
+            return base_dir
+
+        idx = 1
+        while True:
+            candidate = directory / f"K_CreateHDRI_exported_{idx:03d}"
+            if not candidate.exists():
+                candidate.mkdir(exist_ok=False)
+                return candidate
+            idx += 1
 
     def run(self):
         """Execute the HDRI creation process."""
@@ -267,23 +295,28 @@ class WorkerThread(QThread):
             raw_exts = {".dng", ".raf", ".arw"}
             raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts]
             tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff")]
+            exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr"]
             allow_direct_step3 = self.run_step3 and not (self.run_step1 or self.run_step2)
 
             self._emit_file_preview("RAW候補", sorted(raw_files))
             self._emit_file_preview("TIFF候補", sorted(tiff_files))
+            self._emit_file_preview("EXR候補", sorted(exr_files))
 
             if not raw_files:
                 if allow_direct_step3:
-                    self.safe_emit(self.progress_update, f"RAW未検出。Step 3 を入力フォルダ直下のTIFFで処理します: {self.dng_dir}")
+                    if not self.chj2_mode:
+                        self.safe_emit(self.finished, False, "PTGui スティッチは CHJ2 モードの ACEScg EXR 入力が必須です。")
+                        return
                 else:
                     self.safe_emit(self.finished, False, f"Step 1/2 用のRAWが見つかりません: {self.dng_dir}")
                     return
 
-            self.safe_emit(self.progress_update, f"RAWファイル数（Step1/2用）: {len(raw_files)}")
+            if raw_files:
+                self.safe_emit(self.progress_update, f"RAWファイル数（Step1/2用）: {len(raw_files)}")
 
             processed_dirs = {}
             raw_items = []
-            direct_step3_tiffs = []
+            direct_step3_exrs = {}
             if not (self.run_step1 or self.run_step2 or self.run_step3):
                 self.finished.emit(False, "実行ステップが選択されていません。")
                 return
@@ -294,8 +327,10 @@ class WorkerThread(QThread):
                 for i, raw_path in enumerate(raw_files, 1):
                     self._check_abort()
                     directory = raw_path.parent
-                    export_dir = directory / "K_CreateHDRI_exported"
-                    export_dir.mkdir(exist_ok=True)
+                    export_dir = processed_dirs.get(directory)
+                    if export_dir is None:
+                        export_dir = self._prepare_export_dir(directory)
+                        processed_dirs[directory] = export_dir
 
                     self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
 
@@ -319,10 +354,9 @@ class WorkerThread(QThread):
                         )
 
                     if not final_tiff:
-                        self.progress_update.emit(f"⚠ Failed to convert: {raw_path.name}")
-                        continue
+                        self.finished.emit(False, f"Step 1 failed: TIFF変換に失敗しました: {raw_path.name}")
+                        return
 
-                    processed_dirs[directory] = export_dir
                     raw_items.append((raw_path, final_tiff, export_dir))
                     self.progress_update.emit(f"✓ TIFF作成: {raw_path.name}")
             elif self.run_step2 or self.run_step3:
@@ -337,14 +371,22 @@ class WorkerThread(QThread):
 
             if not raw_items:
                 if allow_direct_step3:
-                    processed_dirs[self.dng_dir] = self.dng_dir
-                    direct_step3_tiffs = sorted(
-                        [f for f in tiff_files if "_acescg" not in f.name.lower()],
-                        key=lambda p: p.name,
-                    )
-                    if not direct_step3_tiffs:
-                        self.finished.emit(False, "Step 3 用の TIFF が見つかりません。入力フォルダを確認してください。")
+                    if not self.chj2_mode:
+                        self.finished.emit(False, "PTGui スティッチは CHJ2 モードの ACEScg EXR 入力が必須です。")
                         return
+
+                    acescg_exrs = sorted(
+                        [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
+                        key=lambda p: str(p),
+                    )
+                    if not acescg_exrs:
+                        self.finished.emit(False, "Step 3 用の ACEScg EXR が見つかりません。")
+                        return
+
+                    for exr_path in acescg_exrs:
+                        direct_step3_exrs.setdefault(exr_path.parent, []).append(exr_path)
+                    for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
+                        self.progress_update.emit(f"Step3 直接入力(EXR): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
@@ -386,7 +428,8 @@ class WorkerThread(QThread):
                     run_exiftool(self.config, raw_path, tiff_path)
 
                     if not ocio_in:
-                        self.progress_update.emit(f"⚠ 未対応カメラモデル: '{model}' -> IDT適用をスキップ")
+                        self.finished.emit(False, f"Step 2 failed: 未対応カメラモデルのためIDTを適用できません: '{model}' ({raw_path.name})")
+                        return
                     else:
                         acescg_exr = export_dir / f"{raw_path.stem}_ACEScg.exr"
                         self.progress_update.emit(f"IDT適用: {ocio_in} -> ACEScg EXR 出力: {acescg_exr.name}")
@@ -400,7 +443,7 @@ class WorkerThread(QThread):
                     nuke_cmd = [
                         self.nuke_exe,
                         "-t",
-                        str(Path(__file__).resolve().parent / "nuke_apply_idt.py"),
+                        str(Path(__file__).absolute().parent / "nuke_apply_idt.py"),
                         str(self.chj2_ocioz_path),
                         "ACEScg",
                         "ACEScg",
@@ -424,7 +467,8 @@ class WorkerThread(QThread):
                     else:
                         if self.is_aborted():
                             raise InterruptedError("Cancelled by user")
-                        self.progress_update.emit("⚠ Nuke IDT が失敗しました。")
+                        self.finished.emit(False, "Step 2 failed: Nuke IDT が失敗しました。")
+                        return
             elif self.run_step2:
                 self.progress_update.emit("\nStep 2/3: メタデータ反映")
                 for i, (raw_path, tiff_path, _export_dir) in enumerate(raw_items, 1):
@@ -435,30 +479,51 @@ class WorkerThread(QThread):
 
             stitch_output_label = None
             if self.run_step3 and self.stitch_engine == "ptgui":
-                if (self.run_step1 or self.run_step2) and not (self.workflow == "libraw" or self.chj2_mode):
-                    self.finished.emit(False, "PTGuiスティッチは LibRaw/CHJ2 ワークフローで実行してください。")
+                if not self.chj2_mode:
+                    self.finished.emit(False, "PTGuiスティッチは CHJ2 モードで Step 2(IDT) を実行した ACEScg EXR が必要です。")
                     return
                 self._check_abort()
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
                 for raw_path, tiff_path, export_dir in raw_items:
-                    ptgui_inputs.setdefault(export_dir, []).append(tiff_path)
+                    acescg_exr = export_dir / f"{raw_path.stem}_ACEScg.exr"
+                    if not acescg_exr.exists():
+                        self.finished.emit(False, f"Step 3 failed: ACEScg EXR が見つかりません: {acescg_exr}")
+                        return
+                    ptgui_inputs.setdefault(export_dir, []).append(acescg_exr)
                     cam_model = self._detect_camera_model(raw_path)
                     if cam_model:
                         ptgui_camera_models.setdefault(export_dir, set()).add(cam_model)
-                if direct_step3_tiffs:
-                    ptgui_inputs[self.dng_dir] = direct_step3_tiffs
+
+                for export_dir, files in direct_step3_exrs.items():
+                    ptgui_inputs.setdefault(export_dir, []).extend(files)
+
+                if not ptgui_inputs:
+                    self.finished.emit(False, "Step 3 failed: PTGui に渡す ACEScg EXR がありません。")
+                    return
 
                 for export_dir, inputs in ptgui_inputs.items():
                     self._check_abort()
                     inputs_sorted = sorted(inputs, key=lambda p: Path(p).name)
                     self.progress_update.emit(f"PTGui: {export_dir}")
+                    self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
+                    for p in inputs_sorted:
+                        self.progress_update.emit(f"    - {p}")
                     camera_models = ptgui_camera_models.get(export_dir, set())
                     model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
-                    expected_template = str(self.ptgui_template_path) if self.ptgui_template_path else "(K_SHOW not set)"
                     template_path = None
-                    if model_norms == {"X-E5"}:
+                    if self.ptgui_template_override_path:
+                        if not self.ptgui_template_override_path.is_file():
+                            self.finished.emit(
+                                False,
+                                f"Step 3 failed: PTGuiテンプレート override が見つかりません: {self.ptgui_template_override_path}"
+                            )
+                            return
+                        template_path = self.ptgui_template_override_path
+                        self.progress_update.emit(f"  PTGuiテンプレート override 使用: {template_path}")
+                    elif model_norms == {"X-E5"}:
+                        expected_template = str(self.ptgui_template_path) if self.ptgui_template_path else "(K_SHOW not set)"
                         template_path = self._resolve_ptgui_template_for_model("X-E5")
                         self.progress_update.emit(f"  PTGuiテンプレート候補: {expected_template}")
                     if template_path:
@@ -516,7 +581,10 @@ class WorkerThread(QThread):
             output_lines = ["実行ステップ:"] + [f"  - {step}" for step in completed_steps]
             output_lines.append("出力:")
             if self.run_step1:
-                output_lines.append("  - Raw TIFF")
+                if self.workflow == "darktable":
+                    output_lines.append("  - Rec.2020 TIFF (Darktable)")
+                else:
+                    output_lines.append("  - Raw TIFF")
             if self.run_step2 and self.chj2_mode:
                 output_lines.append("  - ACEScg EXR (IDT適用済み)")
             if stitch_output_label:
@@ -630,15 +698,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(preset_group)
 
         # Step 1: Develop
-        self.workflow_group = QGroupBox("Step 1: 現像")
+        self.workflow_group = QGroupBox("Step 1: 現像（TIFFを書き出し）")
         workflow_layout = QVBoxLayout()
         self.step1_only_checkbox = self._create_step_toggle("develop")
         workflow_layout.addWidget(self.step1_only_checkbox)
         self.workflow_combo = QComboBox()
-        self.workflow_combo.addItem("LibRaw（RAW→TIFF）", "libraw")
+        self.workflow_combo.addItem("LibRaw（Raw TIFF）", "libraw")
         if self.config.platform == "win32":
             self.workflow_combo.addItem(
-                "Darktable（Rec.2020 TIFF→EXR ACEScg / Theta Z1 / Windowsのみ）",
+                "Darktable（Rec.2020 TIFF / Theta Z1 / Windowsのみ）",
                 "darktable"
             )
         self.workflow_combo.currentIndexChanged.connect(self.on_workflow_changed)
@@ -684,6 +752,14 @@ class MainWindow(QMainWindow):
         self.stitch_engine_combo.addItem("Nuke", "nuke")
         self.stitch_engine_combo.currentIndexChanged.connect(self.on_stitch_engine_changed)
         ptgui_layout.addWidget(self.stitch_engine_combo)
+        self.ptgui_template_override_input = QLineEdit()
+        self.ptgui_template_override_input.setPlaceholderText("PTGuiテンプレート override（任意 .pts）")
+        self.ptgui_template_override_browse_btn = QPushButton("テンプレート参照…")
+        self.ptgui_template_override_browse_btn.clicked.connect(self.browse_ptgui_template)
+        ptgui_template_layout = QHBoxLayout()
+        ptgui_template_layout.addWidget(self.ptgui_template_override_input)
+        ptgui_template_layout.addWidget(self.ptgui_template_override_browse_btn)
+        ptgui_layout.addLayout(ptgui_template_layout)
         self.stitch_note_label = QLabel("")
         self.stitch_note_label.setWordWrap(True)
         ptgui_layout.addWidget(self.stitch_note_label)
@@ -737,6 +813,18 @@ class MainWindow(QMainWindow):
         )
         if directory:
             self.dir_input.setText(directory)
+
+    def browse_ptgui_template(self):
+        """Open file browser dialog for optional PTGui template override."""
+        start_dir = str(Path(self.ptgui_template_override_input.text()).parent) if self.ptgui_template_override_input.text().strip() else str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "PTGuiテンプレートを選択",
+            start_dir,
+            "PTGui Project Template (*.pts);;All Files (*)",
+        )
+        if file_path:
+            self.ptgui_template_override_input.setText(file_path)
 
     def on_show_preset_changed(self, _index=None):
         preset = self.show_preset_combo.currentData()
@@ -842,9 +930,10 @@ class MainWindow(QMainWindow):
     def on_stitch_engine_changed(self):
         engine = self.stitch_engine_combo.currentData()
         if engine == "nuke":
-            self.stitch_note_label.setText("※ Nuke スティッチは STMap ベースで、現在は THETA 素材のみ対応です。")
+            self.stitch_note_label.setText("※ Nuke スティッチは STMap ベースで、現在はTheta Z1素材のみ対応です。")
         else:
             self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
+        self.update_step_sections_enabled()
 
     def _create_step_toggle(self, step_name):
         button = QPushButton("OFF")
@@ -908,6 +997,9 @@ class MainWindow(QMainWindow):
         self.ocio_display_label.setEnabled(step2_enabled)
         self.stitch_engine_combo.setEnabled(run_step3)
         self.stitch_note_label.setEnabled(run_step3)
+        ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
+        self.ptgui_template_override_input.setEnabled(run_step3 and ptgui_selected)
+        self.ptgui_template_override_browse_btn.setEnabled(run_step3 and ptgui_selected)
 
     def start_processing(self):
         """Start the HDRI creation process."""
@@ -918,6 +1010,7 @@ class MainWindow(QMainWindow):
         workflow = self.workflow_combo.currentData()
         run_step1, run_step2, run_step3 = self.get_step_flags()
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
+        ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2 and self.chj2_checkbox.isChecked()
         ocioz_path = self.ocioz_path if apply_ocio else None
         dng_dir = self.dir_input.text().strip()
@@ -1018,6 +1111,13 @@ class MainWindow(QMainWindow):
             if not ok:
                 QMessageBox.warning(self, "PTGui 未検出", message)
                 return
+            if ptgui_template_override_path and not Path(ptgui_template_override_path).is_file():
+                QMessageBox.warning(
+                    self,
+                    "テンプレート未検出",
+                    f"指定したPTGuiテンプレートが見つかりません:\n{ptgui_template_override_path}",
+                )
+                return
 
         # Warn if exiftool is missing (non-fatal)
         if run_step2:
@@ -1056,6 +1156,8 @@ class MainWindow(QMainWindow):
         self.log_text.append("処理を開始します")
         self.log_text.append(f"入力フォルダ: {process_input_dir}")
         self.log_text.append(f"実行ステップ: {', '.join(step_labels)}\n")
+        if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
+            self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
 
         if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
@@ -1085,6 +1187,7 @@ class MainWindow(QMainWindow):
             color_suffix,
             stitch_engine=stitch_engine,
             ptgui_template_path=self.ptgui_xe5_template_path,
+            ptgui_template_override_path=ptgui_template_override_path,
             run_step1=run_step1,
             run_step2=run_step2,
             run_step3=run_step3,
