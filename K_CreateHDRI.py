@@ -822,8 +822,28 @@ class MainWindow(QMainWindow):
         self.ocio_display_label.setVisible(False)
         ocio_layout_v.addWidget(self.ocio_display_label)
 
-        # Show/hide label based on checkbox state
+        # If K_SHOW is unavailable, allow manual OCIO path entry for CHJ2.
+        self.ocio_manual_input = None
+        self.ocio_manual_browse_btn = None
+        self.ocio_manual_row = None
+        if not self.show_ocioz_path:
+            self.ocio_manual_input = QLineEdit()
+            self.ocio_manual_input.setPlaceholderText("OCIO Config path (.ocio/.ocioz) を入力")
+            self.ocio_manual_input.textChanged.connect(self.on_ocio_manual_path_changed)
+            self.ocio_manual_browse_btn = QPushButton("OCIO参照…")
+            self.ocio_manual_browse_btn.clicked.connect(self.browse_ocio_config)
+            self.ocio_manual_row = QWidget()
+            ocio_manual_layout = QHBoxLayout(self.ocio_manual_row)
+            ocio_manual_layout.setContentsMargins(0, 0, 0, 0)
+            ocio_manual_layout.addWidget(self.ocio_manual_input)
+            ocio_manual_layout.addWidget(self.ocio_manual_browse_btn)
+            self.ocio_manual_row.setVisible(False)
+            ocio_layout_v.addWidget(self.ocio_manual_row)
+
+        # Show/hide OCIO UI based on checkbox state
         self.chj2_checkbox.toggled.connect(self.ocio_display_label.setVisible)
+        if self.ocio_manual_row is not None:
+            self.chj2_checkbox.toggled.connect(self.ocio_manual_row.setVisible)
 
         self.ocio_group.setLayout(ocio_layout_v)
         layout.addWidget(self.ocio_group)
@@ -911,6 +931,30 @@ class MainWindow(QMainWindow):
         if file_path:
             self.ptgui_template_override_input.setText(file_path)
 
+    def browse_ocio_config(self):
+        """Open file browser dialog for optional manual OCIO config path."""
+        if self.ocio_manual_input is None:
+            return
+        current_value = self.ocio_manual_input.text().strip()
+        start_dir = str(Path(current_value).parent) if current_value else str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "OCIO Configを選択",
+            start_dir,
+            "OCIO Config (*.ocioz *.ocio);;All Files (*)",
+        )
+        if file_path:
+            self.ocio_manual_input.setText(file_path)
+
+    def on_ocio_manual_path_changed(self, text):
+        """Apply manual OCIO path only when K_SHOW-based default is unavailable."""
+        if self.show_ocioz_path:
+            return
+        self.ocioz_path = text.strip()
+        self.ocio_display_label.setText(
+            f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
+        )
+
     def on_show_preset_changed(self, _index=None):
         preset = self.show_preset_combo.currentData()
         if preset == "none":
@@ -924,9 +968,11 @@ class MainWindow(QMainWindow):
             if self.nuke_combo.count() > 0:
                 self.nuke_combo.setCurrentIndex(0)
 
-            self.ocioz_path = self.show_ocioz_path
+            self.ocioz_path = self.show_ocioz_path or (
+                self.ocio_manual_input.text().strip() if self.ocio_manual_input else ""
+            )
             self.ocio_display_label.setText(
-                f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(K_SHOW not set)'}"
+                f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
             )
             return
 
@@ -942,16 +988,18 @@ class MainWindow(QMainWindow):
         if self.nuke_combo.count() > 0:
             self.nuke_combo.setCurrentIndex(0)
 
-        self.ocioz_path = self.show_ocioz_path
+        self.ocioz_path = self.show_ocioz_path or (
+            self.ocio_manual_input.text().strip() if self.ocio_manual_input else ""
+        )
         self.ocio_display_label.setText(
-            f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(K_SHOW not set)'}"
+            f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
         )
 
-        if not self.ocioz_path:
+        if not self.show_ocioz_path and not self.ocioz_path:
             QMessageBox.warning(
                 self,
                 "Show Preset",
-                "K_SHOW が未設定のため Show IDT パスを設定できませんでした。",
+                "K_SHOW が未設定です。CHJ2 を使う場合は OCIO Config path を入力してください。",
             )
 
     def on_worker_warning_popup(self, message):
@@ -1075,6 +1123,10 @@ class MainWindow(QMainWindow):
         self.nuke_combo.setEnabled(step2_enabled)
         self.chj2_checkbox.setEnabled(step2_enabled)
         self.ocio_display_label.setEnabled(step2_enabled)
+        if self.ocio_manual_input is not None:
+            self.ocio_manual_input.setEnabled(step2_enabled)
+        if self.ocio_manual_browse_btn is not None:
+            self.ocio_manual_browse_btn.setEnabled(step2_enabled)
         self.stitch_engine_combo.setEnabled(run_step3)
         self.stitch_note_label.setEnabled(run_step3)
         ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
@@ -1092,6 +1144,11 @@ class MainWindow(QMainWindow):
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2 and self.chj2_checkbox.isChecked()
+        if not self.show_ocioz_path and self.ocio_manual_input is not None:
+            self.ocioz_path = self.ocio_manual_input.text().strip()
+            self.ocio_display_label.setText(
+                f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
+            )
         ocioz_path = self.ocioz_path if apply_ocio else None
         dng_dir = self.dir_input.text().strip()
         process_input_dir = dng_dir

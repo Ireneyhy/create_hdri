@@ -14,8 +14,15 @@ from pathlib import Path
 
 # --- Global Configuration ---
 SCRIPT_DIR = Path(__file__).absolute().parent
-K_TOOLS_ROOT = Path(os.getenv("K_TOOLS_ROOT"))
 LOG_DIR = SCRIPT_DIR / "_logs"
+
+
+def _get_k_tools_root():
+    """Return K_TOOLS_ROOT as a Path, or None when unset."""
+    value = os.getenv("K_TOOLS_ROOT")
+    if not value:
+        return None
+    return Path(value)
 
 
 def setup_logging():
@@ -66,11 +73,16 @@ class Config:
         self.darktable_style_file = None
         self.darktable_cli = None
         self.darktable_icc = None
+        k_tools_root = _get_k_tools_root()
 
         if self.platform == "win32":
             self._init_darktable_style()
-            self.dcraw = K_TOOLS_ROOT / f"app/LibRaw/Windows/LibRaw-{self.libraw_version}/bin/dcraw_emu.exe"
-            self.exiftool = K_TOOLS_ROOT / f"app/exiftool/Windows/exiftool-{self.exiftool_version}_64/exiftool.exe"
+            if k_tools_root:
+                self.dcraw = k_tools_root / f"app/LibRaw/Windows/LibRaw-{self.libraw_version}/bin/dcraw_emu.exe"
+                self.exiftool = k_tools_root / f"app/exiftool/Windows/exiftool-{self.exiftool_version}_64/exiftool.exe"
+            else:
+                self.dcraw = "dcraw_emu.exe"
+                self.exiftool = "exiftool.exe"
             self.darktable_cli = Path("C:/Program Files/darktable/bin/darktable-cli.exe")
             self.ptgui_exe = Path("C:/Program Files/PTGui/PTGui.exe")
             self.darktable_icc = Path(
@@ -81,8 +93,16 @@ class Config:
             )
         elif self.platform == "linux":
             self.dcraw = "dcraw_emu"  # Assumes it's in the system PATH
-            self.exiftool = K_TOOLS_ROOT / f"app/exiftool/Linux/Image-ExifTool-{self.exiftool_version}/exiftool"
+            if k_tools_root:
+                self.exiftool = k_tools_root / f"app/exiftool/Linux/Image-ExifTool-{self.exiftool_version}/exiftool"
+            else:
+                self.exiftool = "exiftool"
             self.ptgui_exe = Path("/opt/ptgui/PTGui")
+        elif self.platform == "darwin":
+            # Prefer locally installed tools on macOS and avoid K_TOOLS_ROOT.
+            self.dcraw = shutil.which("dcraw_emu") or "dcraw_emu"
+            self.exiftool = shutil.which("exiftool") or "exiftool"
+            self.ptgui_exe = Path("/Applications/PTGui.app/Contents/MacOS/PTGui")
         else:
             logging.error(f"Unsupported operating system: {self.platform}")
             sys.exit(1)
@@ -139,6 +159,8 @@ class Config:
             search_dirs.append(Path("C:/Program Files"))
         elif self.platform == "linux":
             search_dirs.append(Path("/opt"))
+        elif self.platform == "darwin":
+            search_dirs.append(Path("/Applications"))
 
         for sdir in search_dirs:
             if not sdir.is_dir():
