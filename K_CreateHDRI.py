@@ -1353,25 +1353,37 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        # Warn if exiftool is missing (non-fatal)
-        if run_step2:
-            exiftool_warning = None
-            if isinstance(self.config.exiftool, Path):
-                if not self.config.exiftool.is_file():
-                    exiftool_warning = (
-                        "exiftool が見つかりません。\n"
-                        f"{self.config.exiftool}\n\n"
-                        "EXIF コピーはスキップされます。"
-                    )
-            else:
-                if not shutil.which(str(self.config.exiftool)):
-                    exiftool_warning = (
-                        "exiftool が PATH にありません。\n"
-                        f"{self.config.exiftool}\n\n"
-                        "EXIF コピーはスキップされます。"
-                    )
-            if exiftool_warning:
-                QMessageBox.warning(self, "exiftool未検出", exiftool_warning)
+        # Validate required external tools (fatal)
+        def _tool_missing_message(tool_value, tool_name):
+            if isinstance(tool_value, Path):
+                if not tool_value.is_file():
+                    return f"{tool_name} が見つかりません。\n{tool_value}"
+                return None
+            if not shutil.which(str(tool_value)):
+                return f"{tool_name} が PATH にありません。\n{tool_value}"
+            return None
+
+        uses_libraw = run_step1 and (apply_ocio or workflow != "darktable")
+        requires_exiftool = uses_libraw or run_step2
+        missing_tools = []
+
+        if uses_libraw:
+            libraw_error = _tool_missing_message(self.config.dcraw, "LibRaw (dcraw_emu)")
+            if libraw_error:
+                missing_tools.append(libraw_error)
+
+        if requires_exiftool:
+            exiftool_error = _tool_missing_message(self.config.exiftool, "exiftool")
+            if exiftool_error:
+                missing_tools.append(exiftool_error)
+
+        if missing_tools:
+            message = (
+                "\n\n".join(missing_tools)
+                + "\n\nTIFF メタデータを維持できないため処理を中止します。"
+            )
+            QMessageBox.warning(self, "必須ツール未検出", message)
+            return
 
         # Disable UI during processing
         self.start_btn.setEnabled(False)
