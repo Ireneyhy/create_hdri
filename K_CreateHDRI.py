@@ -45,7 +45,8 @@ import qdarktheme
 # Import shared utilities
 from create_hdri_core import (
     Config, setup_logging, run_command, process_with_libraw,
-    run_exiftool, run_ptgui_stitch, build_output_basename
+    run_exiftool, run_ptgui_stitch, build_output_basename,
+    read_source_exposure_metadata,
 )
 from create_hdri_darktable import process_with_darktable
 import logging
@@ -95,6 +96,7 @@ class WorkerThread(QThread):
         self._abort = False
         self._template_warning_shown = False
         self._darktable_unc_warning_shown = False
+        self._source_exposure_cache = {}
 
     def request_abort(self):
         self._abort = True
@@ -163,6 +165,44 @@ class WorkerThread(QThread):
         model_norm = self._normalize_camera_model(camera_model)
         if model_norm == "X-E5" and self.ptgui_template_path and self.ptgui_template_path.is_file():
             return self.ptgui_template_path
+        return None
+
+    def _get_source_exposure_metadata(self, source_path):
+        key = str(Path(source_path))
+        if key in self._source_exposure_cache:
+            return self._source_exposure_cache[key]
+        values = read_source_exposure_metadata(self.config.exiftool, source_path)
+        self._source_exposure_cache[key] = values
+        return values
+
+    def _find_exposure_source_for_exr(self, exr_path):
+        """Best-effort source file lookup for Step3-direct EXR input."""
+        exr_path = Path(exr_path)
+        lower_name = exr_path.name.lower()
+
+        base = exr_path.stem
+        if lower_name.endswith("_acescg.exr"):
+            base = exr_path.name[:-len("_ACEScg.exr")]
+
+        candidates = [
+            exr_path.with_name(f"{base}_raw.tiff"),
+            exr_path.with_name(f"{base}_raw.tif"),
+            exr_path.with_name(f"{base}.tiff"),
+            exr_path.with_name(f"{base}.tif"),
+        ]
+
+        source_parent = exr_path.parent
+        if source_parent.name.lower().startswith("k_createhdri_exported"):
+            source_parent = source_parent.parent
+
+        raw_exts = (".raf", ".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2")
+        for ext in raw_exts:
+            candidates.append(source_parent / f"{base}{ext}")
+            candidates.append(source_parent / f"{base}{ext.upper()}")
+
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
         return None
 
     def _resolve_idt_tool(self):
@@ -587,6 +627,7 @@ class WorkerThread(QThread):
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
+                ptgui_image_metadata = {}
                 if self.chj2_mode:
                     for raw_path, _tiff_path, export_dir in raw_items:
                         acescg_exr = export_dir / f"{raw_path.stem}_ACEScg.exr"
@@ -594,12 +635,22 @@ class WorkerThread(QThread):
                             self.finished.emit(False, f"Step 3 failed: ACEScg EXR が見つかりません: {acescg_exr}")
                             return
                         ptgui_inputs.setdefault(export_dir, []).append(acescg_exr)
+                        source_meta = self._get_source_exposure_metadata(raw_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(export_dir, {})[acescg_exr.name] = source_meta
                         cam_model = self._detect_camera_model(raw_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(export_dir, set()).add(cam_model)
 
                 for export_dir, files in direct_step3_exrs.items():
                     ptgui_inputs.setdefault(export_dir, []).extend(files)
+                    for exr_path in files:
+                        source_path = self._find_exposure_source_for_exr(exr_path)
+                        if not source_path:
+                            continue
+                        source_meta = self._get_source_exposure_metadata(source_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(export_dir, {})[Path(exr_path).name] = source_meta
 
                 if not ptgui_inputs:
                     self.finished.emit(False, "Step 3 failed: PTGui に渡す ACEScg EXR がありません。")
@@ -610,6 +661,11 @@ class WorkerThread(QThread):
                     inputs_sorted = sorted(inputs, key=lambda p: Path(p).name)
                     self.progress_update.emit(f"PTGui: {export_dir}")
                     self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
+                    metadata_for_export = ptgui_image_metadata.get(export_dir, {})
+                    if metadata_for_export:
+                        self.progress_update.emit(
+                            f"  露出メタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                        )
                     for p in inputs_sorted:
                         self.progress_update.emit(f"    - {p}")
                     camera_models = ptgui_camera_models.get(export_dir, set())
@@ -646,6 +702,7 @@ class WorkerThread(QThread):
                         output_ext="exr",
                         project_template=template_path,
                         should_abort=self.is_aborted,
+                        image_metadata_by_filename=metadata_for_export,
                     ):
                         if self.is_aborted():
                             raise InterruptedError("Cancelled by user")
@@ -760,7 +817,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central_widget)
 
         # Input Directory Selection
-        dir_group = QGroupBox("入力フォルダ（全ステップ共通）")
+        dir_group = QGroupBox("入力フォルダ")
         dir_layout = QHBoxLayout()
         self.dir_input = QLineEdit()
         self.dir_input.setPlaceholderText("処理対象フォルダを選択（Step1: RAW / Step2-3: EXR、TIFFも可）…")
@@ -783,7 +840,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(preset_group)
 
         # Step 1: Develop
-        self.workflow_group = QGroupBox("Step 1: 現像（TIFFを書き出し）")
+        self.workflow_group = QGroupBox("Step 1: 現像")
         workflow_layout = QVBoxLayout()
         self.step1_only_checkbox = self._create_step_toggle("develop")
         workflow_layout.addWidget(self.step1_only_checkbox)
@@ -985,8 +1042,7 @@ class MainWindow(QMainWindow):
         self.workflow_combo.setCurrentIndex(0)  # LibRaw
         self.chj2_checkbox.setChecked(True)
         self.stitch_engine_combo.setCurrentIndex(0)
-        if self.nuke_combo.count() > 0:
-            self.nuke_combo.setCurrentIndex(0)
+        self._select_chj2_default_idt_backend()
 
         self.ocioz_path = self.show_ocioz_path or (
             self.ocio_manual_input.text().strip() if self.ocio_manual_input else ""
@@ -1001,6 +1057,32 @@ class MainWindow(QMainWindow):
                 "Show Preset",
                 "K_SHOW が未設定です。CHJ2 を使う場合は OCIO Config path を入力してください。",
             )
+
+    def _select_chj2_default_idt_backend(self):
+        """Prefer Nuke16 backend for CHJ2 preset, then fallback to any Nuke."""
+        if self.nuke_combo.count() == 0:
+            return
+
+        nuke16_index = -1
+        nuke_index = -1
+        for i in range(self.nuke_combo.count()):
+            data = self.nuke_combo.itemData(i)
+            if not (isinstance(data, str) and data.startswith("nuke::")):
+                continue
+            text = (self.nuke_combo.itemText(i) or "").lower()
+            exe = data.lower()
+            if nuke_index < 0:
+                nuke_index = i
+            if "nuke 16" in text or "/nuke16" in exe or "\\nuke16" in exe:
+                nuke16_index = i
+                break
+
+        if nuke16_index >= 0:
+            self.nuke_combo.setCurrentIndex(nuke16_index)
+        elif nuke_index >= 0:
+            self.nuke_combo.setCurrentIndex(nuke_index)
+        else:
+            self.nuke_combo.setCurrentIndex(0)
 
     def on_worker_warning_popup(self, message):
         QMessageBox.warning(self, "警告", message)

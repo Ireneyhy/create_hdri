@@ -3,6 +3,7 @@ import sys
 import os
 import platform
 import subprocess
+import json
 import re
 import logging
 import shutil
@@ -290,7 +291,182 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
         return False
 
 
-def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project_template=None, should_abort=None):
+def _coerce_float(value):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if "/" in text:
+        num, den = text.split("/", 1)
+        return float(num) / float(den)
+    return float(text)
+
+
+def read_source_exposure_metadata(exiftool_path, source_file):
+    """Read exposure fields used by PTGui HDR linking from source metadata."""
+    cmd = [
+        str(exiftool_path),
+        "-j",
+        "-n",
+        "-ExposureTime",
+        "-FNumber",
+        "-ISO",
+        "-ExposureBiasValue",
+        "-ExposureCompensation",
+        str(source_file),
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        payload = json.loads(result.stdout) if result.stdout else []
+        if not payload:
+            return {}
+        row = payload[0]
+        exposure_bias = row.get("ExposureBiasValue")
+        if exposure_bias is None:
+            exposure_bias = row.get("ExposureCompensation")
+
+        values = {
+            "aperture": _coerce_float(row.get("FNumber")),
+            "exposuretime": _coerce_float(row.get("ExposureTime")),
+            "iso": _coerce_float(row.get("ISO")),
+            "exposurebias": _coerce_float(exposure_bias),
+        }
+        return {k: v for k, v in values.items() if v is not None}
+    except Exception as e:
+        logging.warning(f"Failed to read exposure metadata from {source_file}: {e}")
+        return {}
+
+
+def _normalize_ptgui_filename_key(value):
+    return str(value).replace("\\", "/").strip().lower()
+
+
+def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
+    """Inject per-image metadata into PTGui v13 JSON project (.pts)."""
+    project_path = Path(project_path)
+    if not project_path.is_file():
+        logging.warning(f"PTGui project not found for metadata injection: {project_path}")
+        return False
+    if not image_metadata_by_filename:
+        return True
+
+    keyed = {}
+    for name, meta in image_metadata_by_filename.items():
+        if not meta:
+            continue
+        key_norm = _normalize_ptgui_filename_key(Path(name).name)
+        keyed[key_norm] = meta
+
+    if not keyed:
+        return True
+
+    try:
+        with project_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logging.warning(f"Failed to parse PTGui project JSON ({project_path}): {e}")
+        return False
+
+    project_obj = data.get("project", {})
+    group_collections = []
+    for key in ("imagesets", "imagegroups"):
+        groups = project_obj.get(key)
+        if isinstance(groups, list):
+            group_collections.append(groups)
+
+    if not group_collections:
+        logging.warning(f"PTGui project has no imagesets/imagegroups: {project_path}")
+        return False
+
+    updated = 0
+    missing = []
+
+    for groups in group_collections:
+        for group in groups:
+            for image in group.get("images", []):
+                filename = image.get("filename")
+                if not filename:
+                    continue
+
+                fname_key = _normalize_ptgui_filename_key(Path(filename).name)
+                meta_values = keyed.get(fname_key)
+                if not meta_values:
+                    missing.append(filename)
+                    continue
+
+                meta_obj = image.get("metadata")
+                if not isinstance(meta_obj, dict):
+                    meta_obj = {}
+                    image["metadata"] = meta_obj
+                for field in ("aperture", "exposuretime", "iso", "exposurebias"):
+                    if field in meta_values:
+                        meta_obj[field] = meta_values[field]
+                updated += 1
+
+    try:
+        with project_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        logging.warning(f"Failed to write PTGui project JSON ({project_path}): {e}")
+        return False
+
+    logging.info(f"Injected per-image exposure metadata into PTGui project: {updated} image(s)")
+    if missing:
+        unique_missing = sorted({Path(x).name for x in missing})
+        logging.warning(
+            "No exposure metadata source for %d PTGui image(s): %s",
+            len(unique_missing),
+            ", ".join(unique_missing[:12]) + (" ..." if len(unique_missing) > 12 else ""),
+        )
+    return True
+
+
+def set_ptgui_stitchonlyifcontrolpoints(project_path, enabled):
+    """Toggle PTGui batch stitch guard that blocks output when CP coverage is incomplete."""
+    project_path = Path(project_path)
+    if not project_path.is_file():
+        return False
+    try:
+        with project_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logging.warning(f"Failed to parse PTGui project JSON ({project_path}): {e}")
+        return False
+
+    bs = (
+        data.setdefault("project", {})
+        .setdefault("projectsettings", {})
+        .setdefault("batchstitchersettings", {})
+    )
+    bs["stitchonlyifcontrolpoints"] = bool(enabled)
+
+    try:
+        with project_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        logging.warning(f"Failed to write PTGui project JSON ({project_path}): {e}")
+        return False
+    return True
+
+
+def run_ptgui_stitch(
+    config,
+    export_dir,
+    input_images,
+    output_ext="exr",
+    project_template=None,
+    should_abort=None,
+    image_metadata_by_filename=None,
+):
     """Run PTGui stitch for a list of input images.
 
     Creates a .pts project inside export_dir and stitches without GUI.
@@ -308,41 +484,78 @@ def run_ptgui_stitch(config, export_dir, input_images, output_ext="exr", project
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
     project_path = export_dir / f"{export_dir.parent.name}.pts"
-    cmd_base = [
+    cmd_create_base = [
         ptgui_exe,
         "-createproject",
         *inputs,
     ]
-    cmd_tail = [
+
+    cmd_create_tail = [
         "-output",
-        str(project_path),
-        "-stitchnogui",
         str(project_path),
     ]
 
-    stitch_ok = False
+    create_ok = False
     if project_template:
         template_path = Path(project_template)
         if template_path.is_file():
-            cmd_with_template = cmd_base + ["-template", str(template_path)] + cmd_tail
-            stitch_ok = run_command(
+            cmd_with_template = cmd_create_base + ["-template", str(template_path)] + cmd_create_tail
+            create_ok = run_command(
                 cmd_with_template,
-                "PTGui(template)",
+                "PTGui(createproject, template)",
                 capture_output=False,
                 isolate_qt=True,
                 should_abort=should_abort,
             )
-            if not stitch_ok:
+            if not create_ok:
                 logging.warning(
-                    f"PTGui template stitch failed ({template_path}). Falling back to default createproject."
+                    f"PTGui template createproject failed ({template_path}). Falling back to default createproject."
                 )
         else:
             logging.warning(f"PTGui template not found: {template_path}. Falling back to default createproject.")
 
-    if not stitch_ok:
-        cmd = cmd_base + cmd_tail
-        stitch_ok = run_command(cmd, "PTGui", capture_output=False, isolate_qt=True, should_abort=should_abort)
-    return stitch_ok
+    if not create_ok:
+        cmd_create = cmd_create_base + cmd_create_tail
+        create_ok = run_command(
+            cmd_create,
+            "PTGui(createproject)",
+            capture_output=False,
+            isolate_qt=True,
+            should_abort=should_abort,
+        )
+    if not create_ok:
+        logging.warning("PTGui createproject-only command failed; trying legacy combined command.")
+        cmd_legacy = cmd_create_base + cmd_create_tail + ["-stitchnogui", str(project_path)]
+        return run_command(
+            cmd_legacy,
+            "PTGui(legacy)",
+            capture_output=False,
+            isolate_qt=True,
+            should_abort=should_abort,
+        )
+
+    if image_metadata_by_filename:
+        inject_ptgui_image_metadata(project_path, image_metadata_by_filename)
+    else:
+        logging.info("Skipping PTGui exposure metadata injection (no source metadata map).")
+
+    # In template-driven fixed-rig flows, allow stitching even if some CPs are missing.
+    if project_template:
+        if set_ptgui_stitchonlyifcontrolpoints(project_path, False):
+            logging.info("PTGui project updated: stitchonlyifcontrolpoints=False")
+
+    cmd_stitch = [
+        ptgui_exe,
+        "-stitchnogui",
+        str(project_path),
+    ]
+    return run_command(
+        cmd_stitch,
+        "PTGui(stitchnogui)",
+        capture_output=False,
+        isolate_qt=True,
+        should_abort=should_abort,
+    )
 
 
 def find_libraw_output(dng_path):
