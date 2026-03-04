@@ -18,7 +18,7 @@ try:
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox
+        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox, QScrollArea
     )
     from PySide6.QtCore import Qt, QThread, Signal
     PYSIDE_VERSION = 6
@@ -27,7 +27,7 @@ except ImportError:
         from PySide2.QtWidgets import (
             QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
             QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox
+            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox, QScrollArea
         )
         from PySide2.QtCore import Qt, QThread, Signal
         PYSIDE_VERSION = 2
@@ -97,6 +97,10 @@ class WorkerThread(QThread):
         self._template_warning_shown = False
         self._darktable_unc_warning_shown = False
         self._source_exposure_cache = {}
+        self.ocio_output_space = (os.environ.get("K_HDRI_OCIO_OUT_SPACE", "ACEScg") or "ACEScg").strip()
+        self.ocio_working_space = (
+            os.environ.get("K_HDRI_OCIO_WORKING_SPACE", self.ocio_output_space) or self.ocio_output_space
+        ).strip()
 
     def request_abort(self):
         self._abort = True
@@ -267,7 +271,7 @@ class WorkerThread(QThread):
             str(ocioz_path),
             "--colorconvert",
             ocio_in,
-            "ACEScg",
+            self.ocio_output_space,
             "-d",
             "half",
             "--compression",
@@ -276,7 +280,11 @@ class WorkerThread(QThread):
             "-o",
             str(output_exr),
         ]
-        return run_command(cmd, "oiiotool(IDT→ACEScg EXR)", should_abort=self.is_aborted)
+        return run_command(
+            cmd,
+            f"oiiotool(IDT→{self.ocio_output_space} EXR)",
+            should_abort=self.is_aborted,
+        )
 
     def _run_ocioconvert(self, ocioconvert_path, ocioz_path, input_tiff, ocio_in, output_exr):
         output_exr.parent.mkdir(exist_ok=True)
@@ -287,9 +295,14 @@ class WorkerThread(QThread):
             str(input_tiff),
             ocio_in,
             str(output_exr),
-            "ACEScg",
+            self.ocio_output_space,
         ]
-        return run_command(cmd, "ocioconvert(IDT→ACEScg EXR)", env=env, should_abort=self.is_aborted)
+        return run_command(
+            cmd,
+            f"ocioconvert(IDT→{self.ocio_output_space} EXR)",
+            env=env,
+            should_abort=self.is_aborted,
+        )
 
     def _run_pyocio(self, ocioz_path, input_tiff, ocio_in, output_exr):
         import OpenImageIO as oiio
@@ -308,7 +321,7 @@ class WorkerThread(QThread):
             dst,
             src,
             ocio_in,
-            "ACEScg",
+            self.ocio_output_space,
             True,
             "",
             "",
@@ -562,7 +575,9 @@ class WorkerThread(QThread):
                         return
                     else:
                         acescg_exr = export_dir / f"{source_path.stem}_ACEScg.exr"
-                        self.progress_update.emit(f"IDT適用: {ocio_in} -> ACEScg EXR 出力: {acescg_exr.name}")
+                        self.progress_update.emit(
+                            f"IDT適用: {ocio_in} -> {self.ocio_output_space} EXR 出力: {acescg_exr.name}"
+                        )
 
                         if acescg_exr.exists():
                             acescg_exr.unlink()
@@ -577,8 +592,8 @@ class WorkerThread(QThread):
                                 "-t",
                                 str(Path(__file__).absolute().parent / "nuke_apply_idt.py"),
                                 str(self.chj2_ocioz_path),
-                                "ACEScg",
-                                "ACEScg",
+                                self.ocio_working_space,
+                                self.ocio_output_space,
                                 str(tiff_path),
                                 ocio_in,
                                 str(acescg_exr),
@@ -810,11 +825,21 @@ class MainWindow(QMainWindow):
         """Initialize the user interface."""
         self.setWindowTitle(f"K_CreateHDRI")
         self.setMinimumSize(800, 600)
+        self.resize(800, 600)
 
         # Central widget
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        layout = QVBoxLayout(central_widget)
+        central_layout = QVBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        central_layout.addWidget(scroll_area)
+
+        content_widget = QWidget()
+        scroll_area.setWidget(content_widget)
+        layout = QVBoxLayout(content_widget)
 
         # Input Directory Selection
         dir_group = QGroupBox("入力フォルダ")
@@ -967,6 +992,19 @@ class MainWindow(QMainWindow):
         self.step3_only_checkbox.setChecked(False)
         self.on_stitch_engine_changed()
         self.update_step_sections_enabled()
+
+    def center_on_screen(self):
+        """Center window on the current primary screen."""
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        available = screen.availableGeometry()
+        width = min(self.width(), available.width())
+        height = min(self.height(), available.height())
+        self.resize(width, height)
+        x = available.x() + (available.width() - width) // 2
+        y = available.y() + (available.height() - height) // 2
+        self.move(max(available.x(), x), max(available.y(), y))
 
     def browse_directory(self):
         """Open directory browser dialog."""
@@ -1494,6 +1532,7 @@ def main():
     qdarktheme.setup_theme("dark")
 
     window = MainWindow()
+    window.center_on_screen()
     window.show()
 
     # Use proper exit code handling
