@@ -133,6 +133,7 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
         filepath = os.path.join(tiff_dir, tiff_name).replace("\\", "/")
         read_node = nuke.createNode("Read", inpanel=False)
         read_node["file"].setValue(filepath)
+        read_node["colorspace"].setValue("Utility - Rec.2020 - Camera")
 
         # Retrieve and print all metadata first for debugging.
         try:

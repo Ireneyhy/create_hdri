@@ -77,6 +77,7 @@ class WorkerThread(QThread):
         chj2_ocioz_path=None,
         idt_backend_pref=None,
         idt_nuke_exe=None,
+        nuke_merge_ocio_path=None,
     ):
         super().__init__()
         self.config = config
@@ -96,6 +97,7 @@ class WorkerThread(QThread):
         self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
         self.idt_backend_pref = idt_backend_pref
         self.idt_nuke_exe = idt_nuke_exe
+        self.nuke_merge_ocio_path = Path(nuke_merge_ocio_path) if nuke_merge_ocio_path else None
         self._abort = False
         self._template_warning_shown = False
         self._darktable_unc_warning_shown = False
@@ -292,6 +294,8 @@ class WorkerThread(QThread):
         ocio_vars = [k for k in list(env.keys()) if k.upper() == "OCIO" or k.upper().startswith("OCIO_")]
         for var in ocio_vars:
             env.pop(var, None)
+        if self.nuke_merge_ocio_path:
+            env["OCIO"] = str(self.nuke_merge_ocio_path)
 
         self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
         try:
@@ -918,7 +922,10 @@ class MainWindow(QMainWindow):
         self.config = Config()
         self.show_ocioz_path = self._build_show_ocioz_path()
         self.show_ocio_display_name = "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1"
+        self.common_ocio_config_path = self._build_common_ocio_config_path()
         self.ptgui_xe5_template_path = self._build_ptgui_template_path()
+        self.nuke_merge_ocio_env_path = None
+        self.original_ocio_env = os.environ.get("OCIO")
         self.worker = None
         self.log_handler = None
         self.init_ui()
@@ -962,6 +969,13 @@ class MainWindow(QMainWindow):
             return ""
         return os.path.join(k_show, "ColorManagement/PTGuiTemplate/X-E5_ACEScg_Panorama.pts")
 
+    @staticmethod
+    def _build_common_ocio_config_path():
+        k_show = os.environ.get("K_SHOW", "")
+        if not k_show:
+            return ""
+        return os.path.join(k_show, "data/ocio/aces_1.2/config.ocio")
+
     def init_ui(self):
         """Initialize the user interface."""
         self.setWindowTitle(f"K_CreateHDRI")
@@ -999,6 +1013,7 @@ class MainWindow(QMainWindow):
         preset_layout = QVBoxLayout()
         self.show_preset_combo = QComboBox()
         self.show_preset_combo.addItem("None", "none")
+        self.show_preset_combo.addItem("COMMON", "common")
         self.show_preset_combo.addItem("CHJ2", "chj2")
         self.show_preset_combo.currentIndexChanged.connect(self.on_show_preset_changed)
         preset_layout.addWidget(self.show_preset_combo)
@@ -1155,6 +1170,24 @@ class MainWindow(QMainWindow):
 
             self.ocioz_path = self.show_ocioz_path
             self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
+            self.nuke_merge_ocio_env_path = None
+            if self.original_ocio_env is None:
+                os.environ.pop("OCIO", None)
+            else:
+                os.environ["OCIO"] = self.original_ocio_env
+            return
+
+        if preset == "common":
+            self.step1_only_checkbox.setChecked(True)
+            self.step2_only_checkbox.setChecked(False)
+            self.step3_only_checkbox.setChecked(True)
+            self.workflow_combo.setCurrentIndex(0)  # LibRaw
+            self.stitch_engine_combo.setCurrentIndex(1)  # Nuke Merge
+            self.ocioz_path = self.show_ocioz_path
+            self.nuke_merge_ocio_env_path = self.common_ocio_config_path
+            self.ocio_display_label.setText(f"OCIO Config: {self.common_ocio_config_path or '(K_SHOW is not set)'}")
+            if self.common_ocio_config_path:
+                os.environ["OCIO"] = self.common_ocio_config_path
             return
 
         if preset != "chj2":
@@ -1169,6 +1202,11 @@ class MainWindow(QMainWindow):
 
         self.ocioz_path = self.show_ocioz_path
         self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
+        self.nuke_merge_ocio_env_path = None
+        if self.original_ocio_env is None:
+            os.environ.pop("OCIO", None)
+        else:
+            os.environ["OCIO"] = self.original_ocio_env
 
     def _select_chj2_default_idt_backend(self):
         """Prefer Nuke16 backend for CHJ2 preset, then fallback to any Nuke."""
@@ -1335,6 +1373,7 @@ class MainWindow(QMainWindow):
         run_step1, run_step2, run_step3 = self.get_step_flags()
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         stitch_nuke_exe = None
+        nuke_merge_ocio_path = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
         ocioz_path = self.ocioz_path if apply_ocio else None
@@ -1486,6 +1525,15 @@ class MainWindow(QMainWindow):
                     "Nuke Merge には Nuke 実行ファイルが必要です。IDTバックエンドで Nuke を選択するか、Nuke をインストールしてください。",
                 )
                 return
+            if self.nuke_merge_ocio_env_path:
+                nuke_merge_ocio_path = self.nuke_merge_ocio_env_path
+                if not Path(nuke_merge_ocio_path).is_file():
+                    QMessageBox.warning(
+                        self,
+                        "OCIO Config Error",
+                        f"COMMON preset の OCIO config が見つかりません:\n{nuke_merge_ocio_path}",
+                    )
+                    return
 
         # Validate required external tools (fatal)
         def _tool_missing_message(tool_value, tool_name):
@@ -1544,6 +1592,8 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
             self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
+        if run_step3 and stitch_engine == "nuke_merge" and nuke_merge_ocio_path:
+            self.log_text.append(f"Nuke Merge OCIO: {nuke_merge_ocio_path}\n")
 
         if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
@@ -1571,6 +1621,7 @@ class MainWindow(QMainWindow):
             chj2_ocioz_path=ocioz_path,
             idt_backend_pref=idt_backend_pref,
             idt_nuke_exe=idt_nuke_exe,
+            nuke_merge_ocio_path=nuke_merge_ocio_path,
         )
         self.worker.progress_update.connect(self.update_progress)
         self.worker.warning_popup.connect(self.on_worker_warning_popup)
