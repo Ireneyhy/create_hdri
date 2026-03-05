@@ -714,14 +714,32 @@ def run_exiftool(config, source_file, target_file):
         return False
 
 
-def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2_mode=False, should_abort=None):
+def _is_theta_z1_model(camera_model):
+    if not camera_model:
+        return False
+    model = str(camera_model).strip().upper()
+    return model in {"RICOH THETA Z1", "THETA Z1"}
+
+
+def process_with_libraw(
+    config,
+    raw_path,
+    export_dir,
+    color_suffix=None,
+    *,
+    chj2_mode=False,
+    camera_model=None,
+    should_abort=None,
+):
     """Converts a camera RAW (DNG/RAF/ARW) to 16-bit TIFF using dcraw_emu (LibRaw).
 
-    Current recipe (non-CHJ2 + CHJ2 placeholder):
+    Current recipes:
       dcraw_emu -v +M -w -W -H 0 -o 0 -q 11 -g 2.4 12.92 -6 -T -Z <out.tiff> <raw>
+      dcraw_emu -v -w -W -H 0 -o 5 -q 11 -g 2.4 12.92 -6 -T -Z <out.tiff> <raw>  # THETA Z1
 
     Notes:
-    - We force -o 0 (raw/camera space). IDT happens later in Nuke when needed.
+    - Default output is -o 0 (raw/camera space). IDT happens later in Nuke when needed.
+    - THETA Z1 uses output space -o 5 with gamma 2.4/12.92.
     - We use -Z to write output into export_dir (avoid writing next to source).
     """
     export_dir.mkdir(exist_ok=True)
@@ -731,28 +749,37 @@ def process_with_libraw(config, raw_path, export_dir, color_suffix=None, *, chj2
     if out_tiff.exists():
         out_tiff.unlink()
 
+    theta_z1_mode = _is_theta_z1_model(camera_model)
+    output_space = "8" if theta_z1_mode else "0"
+    gamma_power = "2.222" if theta_z1_mode else "2.4"
+    gamma_toe = "12.92" if theta_z1_mode else "4.5"
+
     dcraw_cmd = [
         str(config.dcraw),
         "-v",
-        "+M",
         "-w",
         "-W",
         "-H",
         "0",
         "-o",
-        "0",
+        output_space,
         "-q",
         "11",
         "-g",
-        "2.4",
-        "12.92",
+        gamma_power,
+        gamma_toe,
         "-6",
         "-T",
         "-Z",
         str(out_tiff),
         str(raw_path),
     ]
-    purpose = "LibRaw(CHJ2)" if chj2_mode else "LibRaw"
+    if not theta_z1_mode:
+        dcraw_cmd.insert(2, "+M")
+    if theta_z1_mode:
+        purpose = "LibRaw(THETA_Z1_REC2020_709)"
+    else:
+        purpose = "LibRaw(CHJ2)" if chj2_mode else "LibRaw"
     if not run_command(dcraw_cmd, purpose, should_abort=should_abort):
         return None
 

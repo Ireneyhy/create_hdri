@@ -2,7 +2,7 @@
 """Nuke headless OCIO conversion for CHJ2 ingestion.
 
 Usage (called via `NukeXX.X -t`):
-  nuke_apply_idt.py <config.ocioz> <working_space> <ocio_out> <input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]
+  nuke_apply_idt.py <working_space> <ocio_out> <input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]
 
 Where <output> can be .exr or .tif/.tiff. The file extension determines the writer.
 
@@ -25,19 +25,18 @@ except Exception as e:
 
 
 def main(argv):
-    if len(argv) < 7 or ((len(argv) - 4) % 3) != 0:
+    if len(argv) < 6 or ((len(argv) - 3) % 3) != 0:
         raise SystemExit(
-            "Usage: nuke_apply_idt.py <config.ocioz> <working_space> <ocio_out> "
+            "Usage: nuke_apply_idt.py <working_space> <ocio_out> "
             "<input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]"
         )
 
-    ocioz_path = Path(argv[1])
-    working = argv[2]
-    ocio_out = argv[3]
-    triplets = argv[4:]
+    ocioz_path = (Path(__file__).resolve().parent / "data" / "ocio" /
+                  "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz")
+    working = argv[1]
+    ocio_out = argv[2]
+    triplets = argv[3:]
 
-    if not ocioz_path.exists():
-        raise SystemExit(f"OCIOZ not found: {ocioz_path}")
     if not ocioz_path.exists():
         raise SystemExit(f"OCIOZ not found: {ocioz_path}")
 

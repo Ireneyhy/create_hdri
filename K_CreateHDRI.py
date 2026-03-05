@@ -5,6 +5,7 @@ PySide UI for the HDRI tool - Compatible with both PySide2 and PySide6
 import sys
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 # Add pipeline packages path to sys.path if it exists
@@ -18,7 +19,7 @@ try:
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox, QScrollArea
+        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea
     )
     from PySide6.QtCore import Qt, QThread, Signal
     PYSIDE_VERSION = 6
@@ -27,7 +28,7 @@ except ImportError:
         from PySide2.QtWidgets import (
             QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
             QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QCheckBox, QScrollArea
+            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea
         )
         from PySide2.QtCore import Qt, QThread, Signal
         PYSIDE_VERSION = 2
@@ -67,6 +68,7 @@ class WorkerThread(QThread):
         stitch_engine=None,
         ptgui_template_path=None,
         ptgui_template_override_path=None,
+        stitch_nuke_exe=None,
         run_step1=True,
         run_step2=False,
         run_step3=False,
@@ -86,6 +88,7 @@ class WorkerThread(QThread):
         self.ptgui_template_override_path = (
             Path(ptgui_template_override_path) if ptgui_template_override_path else None
         )
+        self.stitch_nuke_exe = Path(stitch_nuke_exe) if stitch_nuke_exe else None
         self.run_step1 = run_step1
         self.run_step2 = run_step2
         self.run_step3 = run_step3
@@ -262,6 +265,68 @@ class WorkerThread(QThread):
         except Exception:
             return False
 
+    def _resolve_stitch_nuke_exe(self):
+        if self.stitch_nuke_exe and self.stitch_nuke_exe.is_file():
+            return str(self.stitch_nuke_exe)
+        nuke_versions = self.config.find_nuke_versions()
+        if nuke_versions:
+            return str(next(iter(nuke_versions.values())))
+        return None
+
+    def _run_nuke_merge(self, nuke_exe, export_dir):
+        cmd = [
+            str(nuke_exe),
+            "-t",
+            str(self.config.nuke_script),
+            str(export_dir),
+            str(self.config.nuke_file),
+        ]
+        env = os.environ.copy()
+        qt_vars = [
+            k for k in list(env.keys())
+            if any(x in k.upper() for x in ["QT_", "PYSIDE", "PYQT", "QML", "QTWEBENGINE", "DISPLAY"])
+        ]
+        for var in qt_vars:
+            env.pop(var, None)
+        # Nuke merge should rely on template OCIO settings only.
+        ocio_vars = [k for k in list(env.keys()) if k.upper() == "OCIO" or k.upper().startswith("OCIO_")]
+        for var in ocio_vars:
+            env.pop(var, None)
+
+        self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        except Exception as e:
+            self.progress_update.emit(f"  Nuke Merge 実行例外: {e}")
+            return False, "Nuke Merge 実行例外"
+
+        def _emit_tail(label, text_value, max_lines=20):
+            if not text_value:
+                return
+            lines = [ln for ln in str(text_value).splitlines() if ln.strip()]
+            if not lines:
+                return
+            self.progress_update.emit(f"  {label} (last {min(max_lines, len(lines))} lines):")
+            for ln in lines[-max_lines:]:
+                self.progress_update.emit(f"    {ln}")
+
+        _emit_tail("stdout", proc.stdout)
+        _emit_tail("stderr", proc.stderr)
+
+        if proc.returncode != 0:
+            detail = f"Nuke Merge プロセスが異常終了しました (exit={proc.returncode})"
+            self.progress_update.emit(f"  {detail}")
+            return False, detail
+
+        return True, ""
+
     def _run_oiiotool(self, oiiotool_path, ocioz_path, input_tiff, ocio_in, output_exr):
         output_exr.parent.mkdir(exist_ok=True)
         cmd = [
@@ -426,6 +491,7 @@ class WorkerThread(QThread):
             raw_items = []
             direct_step3_exrs = {}
             direct_step2_tiffs = {}
+            direct_step3_rec2020_tiffs = {}
             if allow_direct_step3:
                 acescg_exrs = sorted(
                     [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
@@ -433,6 +499,12 @@ class WorkerThread(QThread):
                 )
                 for exr_path in acescg_exrs:
                     direct_step3_exrs.setdefault(exr_path.parent, []).append(exr_path)
+                rec2020_tiffs = sorted(
+                    [f for f in tiff_files if f.stem.lower().endswith("_rec2020")],
+                    key=lambda p: str(p),
+                )
+                for tiff_path in rec2020_tiffs:
+                    direct_step3_rec2020_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
             if allow_direct_step2_chj2:
                 direct_tiffs = sorted(tiff_files, key=lambda p: str(p))
                 for tiff_path in direct_tiffs:
@@ -457,12 +529,20 @@ class WorkerThread(QThread):
 
                     if self.chj2_mode or self.workflow != "darktable":
                         used_libraw = True
+                        camera_model = self._detect_camera_model(raw_path)
+                        is_theta_z1 = self._normalize_camera_model(camera_model) in {"RICOH THETA Z1", "THETA Z1"}
+                        libraw_color_suffix = "rec2020" if is_theta_z1 else self.color_suffix
+                        if is_theta_z1:
+                            self.progress_update.emit(
+                                "  THETA Z1 検出: Step1 は -o 5 / gamma 2.4-12.92 で TIFF 出力します（_rec2020 suffix）"
+                            )
                         final_tiff = process_with_libraw(
                             self.config,
                             raw_path,
                             export_dir,
-                            self.color_suffix,
+                            libraw_color_suffix,
                             chj2_mode=self.chj2_mode,
+                            camera_model=camera_model,
                             should_abort=self.is_aborted,
                         )
                     else:
@@ -507,11 +587,18 @@ class WorkerThread(QThread):
 
             if not raw_items:
                 if allow_direct_step3:
-                    if not direct_step3_exrs:
+                    if self.stitch_engine == "nuke_merge":
+                        if not direct_step3_rec2020_tiffs:
+                            self.finished.emit(False, "Step 3(Nuke Merge) 用の *_rec2020 TIFF が見つかりません。")
+                            return
+                        for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
+                    elif not direct_step3_exrs:
                         self.finished.emit(False, "Step 3 用の ACEScg EXR が見つかりません。")
                         return
-                    for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
-                        self.progress_update.emit(f"Step3 直接入力(EXR): {export_dir} ({len(files)} files)")
+                    else:
+                        for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(EXR): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
@@ -556,6 +643,7 @@ class WorkerThread(QThread):
                     "X-E5": "Fujifilm X-E5",
                     "X-H2": "Fujifilm X-H2",
                     "ILCE-7RM5": "Sony ILCE-7RM5",
+                    "RICOH THETA Z1": "RICOH THETA Z1",
                 }
 
                 for i, (raw_path, tiff_path, export_dir) in enumerate(raw_items, 1):
@@ -591,7 +679,6 @@ class WorkerThread(QThread):
                                 tool_path,
                                 "-t",
                                 str(Path(__file__).absolute().parent / "nuke_apply_idt.py"),
-                                str(self.chj2_ocioz_path),
                                 self.ocio_working_space,
                                 self.ocio_output_space,
                                 str(tiff_path),
@@ -725,6 +812,58 @@ class WorkerThread(QThread):
                         return
                 self.progress_update.emit("✓ PTGui スティッチ完了")
                 stitch_output_label = "PTGui スティッチ"
+            elif self.run_step3 and self.stitch_engine == "nuke_merge":
+                self._check_abort()
+                self.progress_update.emit("\nStep 3/3: Nuke Merge 開始（THETA Z1 only）")
+                nuke_exe = self._resolve_stitch_nuke_exe()
+                if not nuke_exe:
+                    self.finished.emit(False, "Step 3 failed: Nuke Merge 用の Nuke 実行ファイルが見つかりません。")
+                    return
+                if not self.config.nuke_script.is_file():
+                    self.finished.emit(False, f"Step 3 failed: nuke_merge.py not found: {self.config.nuke_script}")
+                    return
+                if not self.config.nuke_file.is_file():
+                    self.finished.emit(False, f"Step 3 failed: Nuke template not found: {self.config.nuke_file}")
+                    return
+
+                merge_inputs = {}
+                for raw_path, tiff_path, export_dir in raw_items:
+                    tiff_name_lower = tiff_path.name.lower()
+                    if not (tiff_name_lower.endswith("_rec2020.tif") or tiff_name_lower.endswith("_rec2020.tiff")):
+                        continue
+                    model = self._normalize_camera_model(self._detect_camera_model(raw_path))
+                    if model not in {"RICOH THETA Z1", "THETA Z1"}:
+                        self.progress_update.emit(f"  skip(non-theta): {tiff_path.name}")
+                        continue
+                    merge_inputs.setdefault(export_dir, []).append(tiff_path)
+
+                if allow_direct_step3:
+                    for export_dir, files in direct_step3_rec2020_tiffs.items():
+                        merge_inputs.setdefault(export_dir, []).extend(files)
+
+                if not merge_inputs:
+                    self.finished.emit(
+                        False,
+                        "Step 3 failed: Nuke Merge に渡す THETA Z1 *_rec2020 TIFF がありません。",
+                    )
+                    return
+
+                for export_dir, inputs in sorted(merge_inputs.items(), key=lambda kv: str(kv[0])):
+                    self._check_abort()
+                    inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
+                    self.progress_update.emit(f"Nuke Merge: {export_dir} ({len(inputs_sorted)} files)")
+                    for p in inputs_sorted:
+                        self.progress_update.emit(f"  - {p.name}")
+                    ok, detail = self._run_nuke_merge(nuke_exe, export_dir)
+                    if not ok:
+                        if self.is_aborted():
+                            raise InterruptedError("Cancelled by user")
+                        self.finished.emit(False, f"Step 3 failed: Nuke Merge 失敗 ({export_dir}) - {detail}")
+                        return
+                    processed_dirs.setdefault(export_dir, export_dir)
+
+                self.progress_update.emit("✓ Nuke Merge 完了")
+                stitch_output_label = "Nuke Merge (THETA Z1 / Rec2020 TIFF)"
 
             export_folders_str = [str(p) for p in processed_dirs.values()]
             completed_steps = []
@@ -733,7 +872,10 @@ class WorkerThread(QThread):
             if self.run_step2:
                 completed_steps.append("Step 2: IDT/メタデータ")
             if self.run_step3:
-                completed_steps.append("Step 3: PTGui スティッチ")
+                if self.stitch_engine == "nuke_merge":
+                    completed_steps.append("Step 3: Nuke Merge (THETA Z1)")
+                else:
+                    completed_steps.append("Step 3: PTGui スティッチ")
 
             output_lines = ["実行ステップ:"] + [f"  - {step}" for step in completed_steps]
             output_lines.append("出力:")
@@ -741,7 +883,7 @@ class WorkerThread(QThread):
                 if self.workflow == "darktable":
                     output_lines.append("  - Rec.2020 TIFF (Darktable)")
                 else:
-                    output_lines.append("  - Raw TIFF")
+                    output_lines.append("  - TIFF")
             if self.run_step2 and self.chj2_mode:
                 output_lines.append("  - ACEScg EXR (IDT適用済み)")
             if stitch_output_label:
@@ -775,6 +917,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = Config()
         self.show_ocioz_path = self._build_show_ocioz_path()
+        self.show_ocio_display_name = "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1"
         self.ptgui_xe5_template_path = self._build_ptgui_template_path()
         self.worker = None
         self.log_handler = None
@@ -805,13 +948,11 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _build_show_ocioz_path():
-        k_show = os.environ.get("K_SHOW", "")
-        if not k_show:
-            return ""
-        return os.path.join(
-            k_show,
-            "ColorManagement/OCIO/20260218_OCIO_ACES2.0/config/20260218/"
-            "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz",
+        return str(
+            Path(__file__).resolve().parent
+            / "data"
+            / "ocio"
+            / "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz",
         )
 
     @staticmethod
@@ -870,10 +1011,10 @@ class MainWindow(QMainWindow):
         self.step1_only_checkbox = self._create_step_toggle("develop")
         workflow_layout.addWidget(self.step1_only_checkbox)
         self.workflow_combo = QComboBox()
-        self.workflow_combo.addItem("LibRaw（Raw TIFF）", "libraw")
+        self.workflow_combo.addItem("LibRaw", "libraw")
         if self.config.platform == "win32":
             self.workflow_combo.addItem(
-                "Darktable（Rec.2020 TIFF / Theta Z1 / Windowsのみ）",
+                "Darktable（Theta Z1 / Windowsのみ）",
                 "darktable"
             )
         self.workflow_combo.currentIndexChanged.connect(self.on_workflow_changed)
@@ -893,39 +1034,12 @@ class MainWindow(QMainWindow):
         self.nuke_combo.setEnabled(False)
         ocio_layout_v.addWidget(self.nuke_combo)
 
-        self.chj2_checkbox = QCheckBox("CHJ2")
-        ocio_layout_v.addWidget(self.chj2_checkbox)
-
         # Display OCIO path
         self.ocio_display_label = QLabel(
-            f"OCIO Config: {self.show_ocioz_path if self.show_ocioz_path else '(K_SHOW not set)'}"
+            f"OCIO Config: {self.show_ocio_display_name}"
         )
         self.ocio_display_label.setWordWrap(True)
-        self.ocio_display_label.setVisible(False)
         ocio_layout_v.addWidget(self.ocio_display_label)
-
-        # If K_SHOW is unavailable, allow manual OCIO path entry for CHJ2.
-        self.ocio_manual_input = None
-        self.ocio_manual_browse_btn = None
-        self.ocio_manual_row = None
-        if not self.show_ocioz_path:
-            self.ocio_manual_input = QLineEdit()
-            self.ocio_manual_input.setPlaceholderText("OCIO Config path (.ocio/.ocioz) を入力")
-            self.ocio_manual_input.textChanged.connect(self.on_ocio_manual_path_changed)
-            self.ocio_manual_browse_btn = QPushButton("OCIO参照…")
-            self.ocio_manual_browse_btn.clicked.connect(self.browse_ocio_config)
-            self.ocio_manual_row = QWidget()
-            ocio_manual_layout = QHBoxLayout(self.ocio_manual_row)
-            ocio_manual_layout.setContentsMargins(0, 0, 0, 0)
-            ocio_manual_layout.addWidget(self.ocio_manual_input)
-            ocio_manual_layout.addWidget(self.ocio_manual_browse_btn)
-            self.ocio_manual_row.setVisible(False)
-            ocio_layout_v.addWidget(self.ocio_manual_row)
-
-        # Show/hide OCIO UI based on checkbox state
-        self.chj2_checkbox.toggled.connect(self.ocio_display_label.setVisible)
-        if self.ocio_manual_row is not None:
-            self.chj2_checkbox.toggled.connect(self.ocio_manual_row.setVisible)
 
         self.ocio_group.setLayout(ocio_layout_v)
         layout.addWidget(self.ocio_group)
@@ -937,6 +1051,7 @@ class MainWindow(QMainWindow):
         ptgui_layout.addWidget(self.step3_only_checkbox)
         self.stitch_engine_combo = QComboBox()
         self.stitch_engine_combo.addItem("PTGui", "ptgui")
+        self.stitch_engine_combo.addItem("Nuke Merge (THETA Z1 only)", "nuke_merge")
         self.stitch_engine_combo.currentIndexChanged.connect(self.on_stitch_engine_changed)
         ptgui_layout.addWidget(self.stitch_engine_combo)
         self.ptgui_template_override_input = QLineEdit()
@@ -1026,30 +1141,6 @@ class MainWindow(QMainWindow):
         if file_path:
             self.ptgui_template_override_input.setText(file_path)
 
-    def browse_ocio_config(self):
-        """Open file browser dialog for optional manual OCIO config path."""
-        if self.ocio_manual_input is None:
-            return
-        current_value = self.ocio_manual_input.text().strip()
-        start_dir = str(Path(current_value).parent) if current_value else str(Path.home())
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "OCIO Configを選択",
-            start_dir,
-            "OCIO Config (*.ocioz *.ocio);;All Files (*)",
-        )
-        if file_path:
-            self.ocio_manual_input.setText(file_path)
-
-    def on_ocio_manual_path_changed(self, text):
-        """Apply manual OCIO path only when K_SHOW-based default is unavailable."""
-        if self.show_ocioz_path:
-            return
-        self.ocioz_path = text.strip()
-        self.ocio_display_label.setText(
-            f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
-        )
-
     def on_show_preset_changed(self, _index=None):
         preset = self.show_preset_combo.currentData()
         if preset == "none":
@@ -1058,17 +1149,12 @@ class MainWindow(QMainWindow):
             self.step2_only_checkbox.setChecked(False)
             self.step3_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
-            self.chj2_checkbox.setChecked(False)
             self.stitch_engine_combo.setCurrentIndex(0)
             if self.nuke_combo.count() > 0:
                 self.nuke_combo.setCurrentIndex(0)
 
-            self.ocioz_path = self.show_ocioz_path or (
-                self.ocio_manual_input.text().strip() if self.ocio_manual_input else ""
-            )
-            self.ocio_display_label.setText(
-                f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
-            )
+            self.ocioz_path = self.show_ocioz_path
+            self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
             return
 
         if preset != "chj2":
@@ -1078,23 +1164,11 @@ class MainWindow(QMainWindow):
         self.step2_only_checkbox.setChecked(True)
         self.step3_only_checkbox.setChecked(True)
         self.workflow_combo.setCurrentIndex(0)  # LibRaw
-        self.chj2_checkbox.setChecked(True)
         self.stitch_engine_combo.setCurrentIndex(0)
         self._select_chj2_default_idt_backend()
 
-        self.ocioz_path = self.show_ocioz_path or (
-            self.ocio_manual_input.text().strip() if self.ocio_manual_input else ""
-        )
-        self.ocio_display_label.setText(
-            f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
-        )
-
-        if not self.show_ocioz_path and not self.ocioz_path:
-            QMessageBox.warning(
-                self,
-                "Show Preset",
-                "K_SHOW が未設定です。CHJ2 を使う場合は OCIO Config path を入力してください。",
-            )
+        self.ocioz_path = self.show_ocioz_path
+        self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
 
     def _select_chj2_default_idt_backend(self):
         """Prefer Nuke16 backend for CHJ2 preset, then fallback to any Nuke."""
@@ -1176,11 +1250,14 @@ class MainWindow(QMainWindow):
             # Darktable and IDT cannot coexist.
             if self.step2_only_checkbox.isChecked():
                 self.step2_only_checkbox.setChecked(False)
-            self.chj2_checkbox.setChecked(False)
         self.update_step_sections_enabled()
 
     def on_stitch_engine_changed(self):
-        self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
+        stitch_engine = self.stitch_engine_combo.currentData()
+        if stitch_engine == "nuke_merge":
+            self.stitch_note_label.setText("※ Nuke Merge は THETA Z1 の Step1 出力 *_rec2020.tiff を使用します。")
+        else:
+            self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
         self.update_step_sections_enabled()
 
     def _create_step_toggle(self, step_name):
@@ -1241,12 +1318,7 @@ class MainWindow(QMainWindow):
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
         self.nuke_combo.setEnabled(step2_enabled)
-        self.chj2_checkbox.setEnabled(step2_enabled)
         self.ocio_display_label.setEnabled(step2_enabled)
-        if self.ocio_manual_input is not None:
-            self.ocio_manual_input.setEnabled(step2_enabled)
-        if self.ocio_manual_browse_btn is not None:
-            self.ocio_manual_browse_btn.setEnabled(step2_enabled)
         self.stitch_engine_combo.setEnabled(run_step3)
         self.stitch_note_label.setEnabled(run_step3)
         ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
@@ -1262,13 +1334,9 @@ class MainWindow(QMainWindow):
         workflow = self.workflow_combo.currentData()
         run_step1, run_step2, run_step3 = self.get_step_flags()
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
+        stitch_nuke_exe = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
-        apply_ocio = run_step2 and self.chj2_checkbox.isChecked()
-        if not self.show_ocioz_path and self.ocio_manual_input is not None:
-            self.ocioz_path = self.ocio_manual_input.text().strip()
-            self.ocio_display_label.setText(
-                f"OCIO Config: {self.ocioz_path if self.ocioz_path else '(not set)'}"
-            )
+        apply_ocio = run_step2
         ocioz_path = self.ocioz_path if apply_ocio else None
         dng_dir = self.dir_input.text().strip()
         process_input_dir = dng_dir
@@ -1294,7 +1362,6 @@ class MainWindow(QMainWindow):
             run_step2 = False
             apply_ocio = False
             self.step2_only_checkbox.setChecked(False)
-            self.chj2_checkbox.setChecked(False)
             if not (run_step1 or run_step2 or run_step3):
                 QMessageBox.warning(
                     self,
@@ -1390,6 +1457,35 @@ class MainWindow(QMainWindow):
                     f"指定したPTGuiテンプレートが見つかりません:\n{ptgui_template_override_path}",
                 )
                 return
+        elif run_step3 and stitch_engine == "nuke_merge":
+            if not self.config.nuke_script.is_file():
+                QMessageBox.warning(
+                    self,
+                    "Nuke Merge未検出",
+                    f"nuke_merge.py が見つかりません:\n{self.config.nuke_script}",
+                )
+                return
+            if not self.config.nuke_file.is_file():
+                QMessageBox.warning(
+                    self,
+                    "Nuke Mergeテンプレート未検出",
+                    f"Nukeテンプレートが見つかりません:\n{self.config.nuke_file}",
+                )
+                return
+            selected = self.nuke_combo.currentData()
+            if isinstance(selected, str) and selected.startswith("nuke::"):
+                stitch_nuke_exe = selected.split("::", 1)[1]
+            else:
+                nuke_versions = self.config.find_nuke_versions()
+                if nuke_versions:
+                    stitch_nuke_exe = str(next(iter(nuke_versions.values())))
+            if not stitch_nuke_exe or not Path(stitch_nuke_exe).is_file():
+                QMessageBox.warning(
+                    self,
+                    "Nuke Merge未検出",
+                    "Nuke Merge には Nuke 実行ファイルが必要です。IDTバックエンドで Nuke を選択するか、Nuke をインストールしてください。",
+                )
+                return
 
         # Validate required external tools (fatal)
         def _tool_missing_message(tool_value, tool_name):
@@ -1435,7 +1531,10 @@ class MainWindow(QMainWindow):
         if run_step2:
             step_labels.append("Step2 IDT")
         if run_step3:
-            step_labels.append("Step3 スティッチ(PTGui)")
+            if stitch_engine == "nuke_merge":
+                step_labels.append("Step3 マージ(Nuke / THETA Z1)")
+            else:
+                step_labels.append("Step3 スティッチ(PTGui)")
         self.log_text.append("処理を開始します")
         self.log_text.append(f"入力フォルダ: {process_input_dir}")
         self.log_text.append(f"実行ステップ: {', '.join(step_labels)}\n")
@@ -1443,13 +1542,15 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"IDT backend: {self.nuke_combo.currentText()}\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
+        if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
+            self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
 
         if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
                 QMessageBox.critical(
                     self,
                     "OCIO Config Error",
-                    f"OCIO config not found:\n{ocioz_path}\n\nK_SHOW設定やパスを確認してください。",
+                    f"OCIO config not found:\n{ocioz_path}",
                 )
                 return
 
@@ -1462,6 +1563,7 @@ class MainWindow(QMainWindow):
             stitch_engine=stitch_engine,
             ptgui_template_path=self.ptgui_xe5_template_path,
             ptgui_template_override_path=ptgui_template_override_path,
+            stitch_nuke_exe=stitch_nuke_exe,
             run_step1=run_step1,
             run_step2=run_step2,
             run_step3=run_step3,
