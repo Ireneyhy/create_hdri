@@ -4,6 +4,36 @@ import os
 import re
 import platform
 
+
+def force_ocio_aces_12():
+    """
+    Force Nuke root color management to OCIO with aces_1.2 config name.
+    This is best-effort because knob names/options vary by Nuke version.
+    """
+    root = nuke.root()
+    try:
+        if root.knob("colorManagement"):
+            root["colorManagement"].setValue("OCIO")
+    except Exception as e:
+        print(f"[WARNING] Failed to set colorManagement=OCIO: {e}")
+
+    ocio_set = False
+    for knob_name in ("OCIO_config", "ocioConfig", "ocio_config"):
+        knob = root.knob(knob_name)
+        if not knob:
+            continue
+        try:
+            knob.setValue("aces_1.2")
+            print(f"[INFO] Forced OCIO config via knob '{knob_name}' = aces_1.2")
+            ocio_set = True
+            break
+        except Exception as e:
+            print(f"[WARNING] Could not set '{knob_name}' to aces_1.2: {e}")
+
+    if not ocio_set:
+        print("[WARNING] Could not force OCIO config name to aces_1.2 (knob mismatch/version difference).")
+
+
 def _parse_exposure_value(value):
     """
     Parses metadata values such as '-5', '-5.0', or rationals like '-5/1' into float.
@@ -219,6 +249,7 @@ def process_directory(directory, nuke_file):
 
     nuke.scriptOpen(nuke_file)
     print(f"[INFO] Opened script: {nuke_file}")
+    force_ocio_aces_12()
 
     # Update all Read node paths to match current OS environment
     remap_paths()
