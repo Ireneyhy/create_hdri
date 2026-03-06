@@ -200,7 +200,30 @@ class WorkerThread(QThread):
             exr_path.with_name(f"{base}.tif"),
         ]
 
+        if exr_path.parent.name.startswith("step2_exr_"):
+            step1_dir = exr_path.parent.parent / "step1_tiff"
+            candidates.extend([
+                step1_dir / f"{base}_raw.tiff",
+                step1_dir / f"{base}_raw.tif",
+                step1_dir / f"{base}.tiff",
+                step1_dir / f"{base}.tif",
+            ])
+        if exr_path.parent.name.startswith("step3_"):
+            step1_dir = exr_path.parent.parent / "step1_tiff"
+            candidates.extend([
+                step1_dir / f"{base}_raw.tiff",
+                step1_dir / f"{base}_raw.tif",
+                step1_dir / f"{base}.tiff",
+                step1_dir / f"{base}.tif",
+            ])
+
         source_parent = exr_path.parent
+        if (
+            source_parent.name == "step1_tiff"
+            or source_parent.name.startswith("step2_exr_")
+            or source_parent.name.startswith("step3_")
+        ):
+            source_parent = source_parent.parent
         if source_parent.name.lower().startswith("k_createhdri_exported"):
             source_parent = source_parent.parent
 
@@ -275,13 +298,17 @@ class WorkerThread(QThread):
             return str(next(iter(nuke_versions.values())))
         return None
 
-    def _run_nuke_merge(self, nuke_exe, export_dir):
+    def _run_nuke_merge(self, nuke_exe, output_dir, input_dir=None):
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        input_dir = Path(input_dir) if input_dir else output_dir
         cmd = [
             str(nuke_exe),
             "-t",
             str(self.config.nuke_script),
-            str(export_dir),
+            str(output_dir),
             str(self.config.nuke_file),
+            str(input_dir),
         ]
         env = os.environ.copy()
         qt_vars = [
@@ -297,6 +324,8 @@ class WorkerThread(QThread):
         if self.nuke_merge_ocio_path:
             env["OCIO"] = str(self.nuke_merge_ocio_path)
 
+        self.progress_update.emit(f"  Nuke Merge input: {input_dir}")
+        self.progress_update.emit(f"  Nuke Merge output: {output_dir}")
         self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
         try:
             proc = subprocess.run(
@@ -435,15 +464,19 @@ class WorkerThread(QThread):
 
         base = build_output_basename(raw_path, self.color_suffix)
         for export_dir in export_dirs:
+            step1_dir = self._get_step1_export_dir(export_dir)
+            search_dirs = [step1_dir, export_dir]
             candidates = [
-                export_dir / f"{base}.tiff",
-                export_dir / f"{base}.tif",
-                export_dir / f"{raw_path.stem}.tiff",
-                export_dir / f"{raw_path.stem}.tif",
+                f"{base}.tiff",
+                f"{base}.tif",
+                f"{raw_path.stem}.tiff",
+                f"{raw_path.stem}.tif",
             ]
-            for candidate in candidates:
-                if candidate.is_file():
-                    return candidate, export_dir
+            for search_dir in search_dirs:
+                for candidate_name in candidates:
+                    candidate = search_dir / candidate_name
+                    if candidate.is_file():
+                        return candidate, export_dir
         return None, export_dirs[0]
 
     def _prepare_export_dir(self, directory):
@@ -459,6 +492,44 @@ class WorkerThread(QThread):
                 candidate.mkdir(exist_ok=False)
                 return candidate
             idx += 1
+
+    def _get_step1_export_dir(self, export_dir):
+        return Path(export_dir) / "step1_tiff"
+
+    def _get_step2_export_dir(self, export_dir, idt_tool=None):
+        suffix = self._get_step2_export_suffix(idt_tool)
+        return Path(export_dir) / f"step2_exr_{suffix}"
+
+    def _get_step2_export_suffix(self, idt_tool=None):
+        name = (idt_tool or "").strip().lower()
+        suffix_map = {
+            "oiiotool": "oiiotool",
+            "pyocio": "pyocio",
+            "ocio": "ocioconvert",
+            "nuke": "nuke",
+        }
+        if name in suffix_map:
+            return suffix_map[name]
+        return "default"
+
+    def _get_step3_export_dir(self, export_dir, stitch_engine=None):
+        root_dir = self._normalize_export_root(export_dir)
+        engine = (stitch_engine or self.stitch_engine or "ptgui").strip().lower()
+        if engine == "nuke_merge":
+            return Path(root_dir) / "step3_nuke_merge"
+        return Path(root_dir) / "step3_ptgui"
+
+    def _normalize_export_root(self, path_value):
+        path = Path(path_value)
+        if (
+            path.name == "step1_tiff"
+            or path.name.startswith("step2_exr_")
+            or path.name.startswith("step3_")
+        ):
+            parent = path.parent
+            if parent.name == "K_CreateHDRI_exported" or parent.name.startswith("K_CreateHDRI_exported_"):
+                return parent
+        return path
 
     def run(self):
         """Execute the HDRI creation process."""
@@ -543,7 +614,7 @@ class WorkerThread(QThread):
                         final_tiff = process_with_libraw(
                             self.config,
                             raw_path,
-                            export_dir,
+                            self._get_step1_export_dir(export_dir),
                             libraw_color_suffix,
                             chj2_mode=self.chj2_mode,
                             camera_model=camera_model,
@@ -553,7 +624,7 @@ class WorkerThread(QThread):
                         final_tiff = process_with_darktable(
                             self.config,
                             raw_path,
-                            export_dir,
+                            self._get_step1_export_dir(export_dir),
                             color_suffix=self.color_suffix,
                             should_abort=self.is_aborted,
                             warn_callback=self._emit_darktable_unc_warning_once,
@@ -585,9 +656,9 @@ class WorkerThread(QThread):
                     return
                 for export_dir, files in sorted(direct_step2_tiffs.items(), key=lambda kv: str(kv[0])):
                     self.progress_update.emit(f"Step2 直接入力(TIFF): {export_dir} ({len(files)} files)")
-                    processed_dirs.setdefault(export_dir, export_dir)
+                    processed_dirs.setdefault(export_dir, self._normalize_export_root(export_dir))
                     for tiff_path in sorted(files, key=lambda p: str(p)):
-                        raw_items.append((tiff_path, tiff_path, export_dir))
+                        raw_items.append((tiff_path, tiff_path, self._normalize_export_root(export_dir)))
 
             if not raw_items:
                 if allow_direct_step3:
@@ -666,7 +737,9 @@ class WorkerThread(QThread):
                         self.finished.emit(False, f"Step 2 failed: 未対応カメラモデルのためIDTを適用できません: '{model}' ({source_path.name})")
                         return
                     else:
-                        acescg_exr = export_dir / f"{source_path.stem}_ACEScg.exr"
+                        step2_export_dir = self._get_step2_export_dir(export_dir, idt_tool)
+                        step2_export_dir.mkdir(parents=True, exist_ok=True)
+                        acescg_exr = step2_export_dir / f"{source_path.stem}_ACEScg.exr"
                         self.progress_update.emit(
                             f"IDT適用: {ocio_in} -> {self.ocio_output_space} EXR 出力: {acescg_exr.name}"
                         )
@@ -736,27 +809,31 @@ class WorkerThread(QThread):
                 ptgui_image_metadata = {}
                 if self.chj2_mode:
                     for raw_path, _tiff_path, export_dir in raw_items:
-                        acescg_exr = export_dir / f"{raw_path.stem}_ACEScg.exr"
+                        acescg_exr = self._get_step2_export_dir(export_dir, idt_tool) / f"{raw_path.stem}_ACEScg.exr"
                         if not acescg_exr.exists():
                             self.finished.emit(False, f"Step 3 failed: ACEScg EXR が見つかりません: {acescg_exr}")
                             return
-                        ptgui_inputs.setdefault(export_dir, []).append(acescg_exr)
+                        ptgui_export_dir = self._get_step3_export_dir(acescg_exr.parent, "ptgui")
+                        ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).append(acescg_exr)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
-                            ptgui_image_metadata.setdefault(export_dir, {})[acescg_exr.name] = source_meta
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[acescg_exr.name] = source_meta
                         cam_model = self._detect_camera_model(raw_path)
                         if cam_model:
-                            ptgui_camera_models.setdefault(export_dir, set()).add(cam_model)
+                            ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
                 for export_dir, files in direct_step3_exrs.items():
-                    ptgui_inputs.setdefault(export_dir, []).extend(files)
+                    ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
+                    ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
                     for exr_path in files:
                         source_path = self._find_exposure_source_for_exr(exr_path)
                         if not source_path:
                             continue
                         source_meta = self._get_source_exposure_metadata(source_path)
                         if source_meta:
-                            ptgui_image_metadata.setdefault(export_dir, {})[Path(exr_path).name] = source_meta
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(exr_path).name] = source_meta
 
                 if not ptgui_inputs:
                     self.finished.emit(False, "Step 3 failed: PTGui に渡す ACEScg EXR がありません。")
@@ -768,10 +845,15 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"PTGui: {export_dir}")
                     self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
                     metadata_for_export = ptgui_image_metadata.get(export_dir, {})
-                    if metadata_for_export:
-                        self.progress_update.emit(
-                            f"  露出メタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                    if not metadata_for_export:
+                        self.finished.emit(
+                            False,
+                            f"Step 3 failed: PTGui 用メタデータを注入できないため中止しました ({export_dir})",
                         )
+                        return
+                    self.progress_update.emit(
+                        f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                    )
                     for p in inputs_sorted:
                         self.progress_update.emit(f"    - {p}")
                     camera_models = ptgui_camera_models.get(export_dir, set())
@@ -814,6 +896,7 @@ class WorkerThread(QThread):
                             raise InterruptedError("Cancelled by user")
                         self.finished.emit(False, f"PTGui stitch failed: {export_dir}")
                         return
+                    processed_dirs.setdefault(export_dir, export_dir)
                 self.progress_update.emit("✓ PTGui スティッチ完了")
                 stitch_output_label = "PTGui スティッチ"
             elif self.run_step3 and self.stitch_engine == "nuke_merge":
@@ -831,6 +914,7 @@ class WorkerThread(QThread):
                     return
 
                 merge_inputs = {}
+                merge_input_roots = {}
                 for raw_path, tiff_path, export_dir in raw_items:
                     tiff_name_lower = tiff_path.name.lower()
                     if not (tiff_name_lower.endswith("_rec2020.tif") or tiff_name_lower.endswith("_rec2020.tiff")):
@@ -839,11 +923,15 @@ class WorkerThread(QThread):
                     if model not in {"RICOH THETA Z1", "THETA Z1"}:
                         self.progress_update.emit(f"  skip(non-theta): {tiff_path.name}")
                         continue
-                    merge_inputs.setdefault(export_dir, []).append(tiff_path)
+                    step3_output_dir = self._get_step3_export_dir(export_dir, "nuke_merge")
+                    merge_inputs.setdefault(step3_output_dir, []).append(tiff_path)
+                    merge_input_roots.setdefault(step3_output_dir, self._normalize_export_root(export_dir))
 
                 if allow_direct_step3:
                     for export_dir, files in direct_step3_rec2020_tiffs.items():
-                        merge_inputs.setdefault(export_dir, []).extend(files)
+                        step3_output_dir = self._get_step3_export_dir(export_dir, "nuke_merge")
+                        merge_inputs.setdefault(step3_output_dir, []).extend(files)
+                        merge_input_roots.setdefault(step3_output_dir, self._normalize_export_root(export_dir))
 
                 if not merge_inputs:
                     self.finished.emit(
@@ -858,7 +946,8 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"Nuke Merge: {export_dir} ({len(inputs_sorted)} files)")
                     for p in inputs_sorted:
                         self.progress_update.emit(f"  - {p.name}")
-                    ok, detail = self._run_nuke_merge(nuke_exe, export_dir)
+                    input_root = merge_input_roots.get(export_dir, Path(export_dir).parent)
+                    ok, detail = self._run_nuke_merge(nuke_exe, export_dir, input_root)
                     if not ok:
                         if self.is_aborted():
                             raise InterruptedError("Cancelled by user")
@@ -978,7 +1067,11 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         """Initialize the user interface."""
-        self.setWindowTitle(f"K_CreateHDRI")
+        window_title = "K_CreateHDRI"
+        if os.environ.get("K_DEV_ROOT"):
+            window_title += " (DEV)"
+        self.setWindowTitle(f"{window_title}")
+
         self.setMinimumSize(800, 600)
         self.resize(800, 600)
 

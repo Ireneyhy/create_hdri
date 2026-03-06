@@ -306,7 +306,7 @@ def _coerce_float(value):
 
 
 def read_source_exposure_metadata(exiftool_path, source_file):
-    """Read exposure fields used by PTGui HDR linking from source metadata."""
+    """Read exposure and white-balance fields used by PTGui from source metadata."""
     cmd = [
         str(exiftool_path),
         "-j",
@@ -316,6 +316,11 @@ def read_source_exposure_metadata(exiftool_path, source_file):
         "-ISO",
         "-ExposureBiasValue",
         "-ExposureCompensation",
+        "-WhiteBalance",
+        "-ColorTemperature",
+        "-Tint",
+        "-AsShotNeutral",
+        "-WB_RGGBLevelsAsShot",
         str(source_file),
     ]
     try:
@@ -339,10 +344,13 @@ def read_source_exposure_metadata(exiftool_path, source_file):
             "exposuretime": _coerce_float(row.get("ExposureTime")),
             "iso": _coerce_float(row.get("ISO")),
             "exposurebias": _coerce_float(exposure_bias),
+            "wbmode": row.get("WhiteBalance"),
+            "whitepoint_temperature": _coerce_float(row.get("ColorTemperature")),
+            "whitepoint_tint": _coerce_float(row.get("Tint")),
         }
         return {k: v for k, v in values.items() if v is not None}
     except Exception as e:
-        logging.warning(f"Failed to read exposure metadata from {source_file}: {e}")
+        logging.warning(f"Failed to read PTGui metadata from {source_file}: {e}")
         return {}
 
 
@@ -355,9 +363,9 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
     project_path = Path(project_path)
     if not project_path.is_file():
         logging.warning(f"PTGui project not found for metadata injection: {project_path}")
-        return False
+        return 0
     if not image_metadata_by_filename:
-        return True
+        return 0
 
     keyed = {}
     for name, meta in image_metadata_by_filename.items():
@@ -367,14 +375,14 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
         keyed[key_norm] = meta
 
     if not keyed:
-        return True
+        return 0
 
     try:
         with project_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:
         logging.warning(f"Failed to parse PTGui project JSON ({project_path}): {e}")
-        return False
+        return 0
 
     project_obj = data.get("project", {})
     group_collections = []
@@ -385,7 +393,7 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
 
     if not group_collections:
         logging.warning(f"PTGui project has no imagesets/imagegroups: {project_path}")
-        return False
+        return 0
 
     updated = 0
     missing = []
@@ -407,9 +415,28 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
                 if not isinstance(meta_obj, dict):
                     meta_obj = {}
                     image["metadata"] = meta_obj
-                for field in ("aperture", "exposuretime", "iso", "exposurebias"):
+                for field in (
+                    "aperture",
+                    "exposuretime",
+                    "iso",
+                    "exposurebias",
+                    "wbmode",
+                ):
                     if field in meta_values:
                         meta_obj[field] = meta_values[field]
+
+                photometric = image.get("photometric")
+                if not isinstance(photometric, dict):
+                    photometric = {}
+                    image["photometric"] = photometric
+                whitepoint = photometric.get("whitepoint")
+                if not isinstance(whitepoint, dict):
+                    whitepoint = {}
+                    photometric["whitepoint"] = whitepoint
+                if "whitepoint_temperature" in meta_values:
+                    whitepoint["temperature"] = meta_values["whitepoint_temperature"]
+                if "whitepoint_tint" in meta_values:
+                    whitepoint["tint"] = meta_values["whitepoint_tint"]
                 updated += 1
 
     try:
@@ -417,17 +444,17 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         logging.warning(f"Failed to write PTGui project JSON ({project_path}): {e}")
-        return False
+        return 0
 
-    logging.info(f"Injected per-image exposure metadata into PTGui project: {updated} image(s)")
+    logging.info(f"Injected per-image PTGui metadata into PTGui project: {updated} image(s)")
     if missing:
         unique_missing = sorted({Path(x).name for x in missing})
         logging.warning(
-            "No exposure metadata source for %d PTGui image(s): %s",
+            "No PTGui metadata source for %d PTGui image(s): %s",
             len(unique_missing),
             ", ".join(unique_missing[:12]) + (" ..." if len(unique_missing) > 12 else ""),
         )
-    return True
+    return updated
 
 
 def set_ptgui_stitchonlyifcontrolpoints(project_path, enabled):
@@ -448,6 +475,30 @@ def set_ptgui_stitchonlyifcontrolpoints(project_path, enabled):
         .setdefault("batchstitchersettings", {})
     )
     bs["stitchonlyifcontrolpoints"] = bool(enabled)
+
+    try:
+        with project_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        logging.warning(f"Failed to write PTGui project JSON ({project_path}): {e}")
+        return False
+    return True
+
+
+def set_ptgui_tonemappanorama(project_path, enabled):
+    """Set PTGui HDR tonemapping flag in the project JSON."""
+    project_path = Path(project_path)
+    if not project_path.is_file():
+        return False
+    try:
+        with project_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logging.warning(f"Failed to parse PTGui project JSON ({project_path}): {e}")
+        return False
+
+    hdr = data.setdefault("project", {}).setdefault("hdrsettings", {})
+    hdr["tonemappanorama"] = bool(enabled)
 
     try:
         with project_path.open("w", encoding="utf-8") as f:
@@ -535,9 +586,19 @@ def run_ptgui_stitch(
         )
 
     if image_metadata_by_filename:
-        inject_ptgui_image_metadata(project_path, image_metadata_by_filename)
+        injected = inject_ptgui_image_metadata(project_path, image_metadata_by_filename)
+        if not injected:
+            logging.warning("PTGui stitch aborted: no metadata was injected into the project.")
+            return False
     else:
-        logging.info("Skipping PTGui exposure metadata injection (no source metadata map).")
+        logging.warning("PTGui stitch aborted: no source metadata map was provided.")
+        return False
+
+    if set_ptgui_tonemappanorama(project_path, False):
+        logging.info("PTGui project updated: hdrsettings.tonemappanorama=False")
+    else:
+        logging.warning("PTGui stitch aborted: failed to set hdrsettings.tonemappanorama=False")
+        return False
 
     # In template-driven fixed-rig flows, allow stitching even if some CPs are missing.
     if project_template:
@@ -549,13 +610,14 @@ def run_ptgui_stitch(
         "-stitchnogui",
         str(project_path),
     ]
-    return run_command(
+    stitch_ok = run_command(
         cmd_stitch,
         "PTGui(stitchnogui)",
         capture_output=False,
         isolate_qt=True,
         should_abort=should_abort,
     )
+    return stitch_ok
 
 
 def find_libraw_output(dng_path):
@@ -685,7 +747,8 @@ def run_exiftool(config, source_file, target_file):
             "-FNumber",
             "-ISO",
             "-DateTimeOriginal",
-            "-Orientation",
+            # Keep TIFF pixels in canonical orientation for Step2/3 consumers.
+            "-Orientation#=1",
             target_file,
         ]
     try:
@@ -735,11 +798,11 @@ def process_with_libraw(
 
     Current recipes:
       dcraw_emu -v +M -w -W -H 0 -o 0 -q 11 -g 2.4 12.92 -6 -T -Z <out.tiff> <raw>
-      dcraw_emu -v -w -W -H 0 -o 5 -q 11 -g 2.4 12.92 -6 -T -Z <out.tiff> <raw>  # THETA Z1
+      dcraw_emu -v -w -W -H 0 -o 8 -q 11 -g 2.222 4.5 -6 -T -Z <out.tiff> <raw>  # THETA Z1
 
     Notes:
     - Default output is -o 0 (raw/camera space). IDT happens later in Nuke when needed.
-    - THETA Z1 uses output space -o 5 with gamma 2.4/12.92.
+    - THETA Z1 uses output space Rec. 2020 with gamma 2.4/12.92.
     - We use -Z to write output into export_dir (avoid writing next to source).
     """
     export_dir.mkdir(exist_ok=True)
@@ -752,7 +815,7 @@ def process_with_libraw(
     theta_z1_mode = _is_theta_z1_model(camera_model)
     output_space = "8" if theta_z1_mode else "0"
     gamma_power = "2.222" if theta_z1_mode else "2.4"
-    gamma_toe = "12.92" if theta_z1_mode else "4.5"
+    gamma_toe = "4.5" if theta_z1_mode else "12.92"
 
     dcraw_cmd = [
         str(config.dcraw),

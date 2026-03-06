@@ -198,6 +198,16 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
         print(f"[INFO] Connected {read_node['file'].value()} (ExposureBiasValue {exposure_bias}) to input {i}")
 
 
+def resolve_tiff_input_dir(directory):
+    """
+    Prefer the split Step1 TIFF folder when present, otherwise keep legacy behavior.
+    """
+    step1_dir = os.path.join(directory, "step1_tiff")
+    if os.path.isdir(step1_dir):
+        return step1_dir
+    return directory
+
+
 def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write4"):
     """
     Renders both EXR and PNG outputs using separate Write nodes.
@@ -237,15 +247,21 @@ def remove_sample_nodes():
             print(f"[INFO] Deleted node: {node_name}")
 
 
-def process_directory(directory, nuke_file):
+def process_directory(output_directory, nuke_file, input_directory=None):
     """
     1. Opens the original Nuke script.
-    2. Connects .tiff files in 'directory'.
-    3. Renders the EXR output to the same folder.
-    4. Saves a new .nk file in 'directory'.
+    2. Connects .tiff files from input_directory.
+    3. Renders EXR/PNG output to output_directory.
+    4. Saves a new .nk file in output_directory.
     """
-    if not os.path.isdir(directory):
-        print(f"[ERROR] {directory} is not a valid directory.")
+    if not os.path.isdir(output_directory):
+        print(f"[ERROR] {output_directory} is not a valid directory.")
+        return
+
+    if input_directory is None:
+        input_directory = output_directory
+    if not os.path.isdir(input_directory):
+        print(f"[ERROR] {input_directory} is not a valid input directory.")
         return
 
     nuke.scriptOpen(nuke_file)
@@ -256,17 +272,19 @@ def process_directory(directory, nuke_file):
     remap_paths()
 
     remove_sample_nodes()
-    connect_tiffs_by_brightness(directory)
-    render_exr_and_png(directory)
+    tiff_input_dir = resolve_tiff_input_dir(input_directory)
+    print(f"[INFO] TIFF input directory: {tiff_input_dir}")
+    connect_tiffs_by_brightness(tiff_input_dir)
+    render_exr_and_png(output_directory)
 
-    output_nk = os.path.join(directory, "autosave_hdr_merge.nk").replace("\\", "/")
+    output_nk = os.path.join(output_directory, "autosave_hdr_merge.nk").replace("\\", "/")
     nuke.scriptSaveAs(output_nk)
     print(f"[INFO] Saved modified script as: {output_nk}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: nuke -t this_script.py <directory> <nuke_file>")
+        print("Usage: nuke -t this_script.py <output_directory> <nuke_file> [input_directory]")
         sys.exit(1)
     
     for k, v in os.environ.items():
@@ -278,6 +296,7 @@ if __name__ == "__main__":
     else:
         print("[WARNING] OCIO environment variable is not set before merge.")
 
-    directory = sys.argv[1]
+    output_directory = sys.argv[1]
     nuke_file = sys.argv[2]
-    process_directory(directory, nuke_file)
+    input_directory = sys.argv[3] if len(sys.argv) >= 4 else output_directory
+    process_directory(output_directory, nuke_file, input_directory)
