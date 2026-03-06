@@ -1302,14 +1302,17 @@ class MainWindow(QMainWindow):
             os.environ["OCIO"] = self.original_ocio_env
 
     def _select_chj2_default_idt_backend(self):
-        """Prefer Nuke16 backend for CHJ2 preset, then fallback to any Nuke."""
+        """Prefer pyocio backend for CHJ2 preset, then fallback to existing order."""
         if self.nuke_combo.count() == 0:
             return
 
+        pyocio_index = -1
         nuke16_index = -1
         nuke_index = -1
         for i in range(self.nuke_combo.count()):
             data = self.nuke_combo.itemData(i)
+            if data in ("pyocio", "python") and pyocio_index < 0:
+                pyocio_index = i
             if not (isinstance(data, str) and data.startswith("nuke::")):
                 continue
             text = (self.nuke_combo.itemText(i) or "").lower()
@@ -1320,7 +1323,9 @@ class MainWindow(QMainWindow):
                 nuke16_index = i
                 break
 
-        if nuke16_index >= 0:
+        if pyocio_index >= 0:
+            self.nuke_combo.setCurrentIndex(pyocio_index)
+        elif nuke16_index >= 0:
             self.nuke_combo.setCurrentIndex(nuke16_index)
         elif nuke_index >= 0:
             self.nuke_combo.setCurrentIndex(nuke_index)
