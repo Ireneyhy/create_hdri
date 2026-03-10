@@ -305,6 +305,26 @@ def _coerce_float(value):
     return float(text)
 
 
+def _normalize_meta_key(key):
+    return re.sub(r"[^a-z0-9]+", "", str(key).lower())
+
+
+def _pick_metadata_value(row, candidate_keys):
+    """Pick the first present value from metadata dict, tolerating prefixed key names."""
+    for key in candidate_keys:
+        if key in row and row.get(key) is not None:
+            return row.get(key), key
+
+    normalized_targets = [_normalize_meta_key(k) for k in candidate_keys]
+    for key, value in row.items():
+        if value is None:
+            continue
+        norm_key = _normalize_meta_key(key)
+        if any(norm_key == target or norm_key.endswith(target) for target in normalized_targets):
+            return value, key
+    return None, None
+
+
 def read_source_exposure_metadata(exiftool_path, source_file):
     """Read exposure and white-balance fields used by PTGui from source metadata."""
     cmd = [
@@ -318,6 +338,8 @@ def read_source_exposure_metadata(exiftool_path, source_file):
         "-ExposureCompensation",
         "-WhiteBalance",
         "-ColorTemperature",
+        "-ColorTempAsShot",
+        "-WhiteBalanceTemperature",
         "-Tint",
         "-AsShotNeutral",
         "-WB_RGGBLevelsAsShot",
@@ -338,6 +360,15 @@ def read_source_exposure_metadata(exiftool_path, source_file):
         exposure_bias = row.get("ExposureBiasValue")
         if exposure_bias is None:
             exposure_bias = row.get("ExposureCompensation")
+        temp_value, temp_key = _pick_metadata_value(
+            row,
+            (
+                "ColorTemperature",
+                "ColorTempAsShot",
+                "WhiteBalanceTemperature",
+            ),
+        )
+        tint_value, _tint_key = _pick_metadata_value(row, ("Tint",))
 
         values = {
             "aperture": _coerce_float(row.get("FNumber")),
@@ -345,9 +376,11 @@ def read_source_exposure_metadata(exiftool_path, source_file):
             "iso": _coerce_float(row.get("ISO")),
             "exposurebias": _coerce_float(exposure_bias),
             "wbmode": row.get("WhiteBalance"),
-            "whitepoint_temperature": _coerce_float(row.get("ColorTemperature")),
-            "whitepoint_tint": _coerce_float(row.get("Tint")),
+            "whitepoint_temperature": _coerce_float(temp_value),
+            "whitepoint_tint": _coerce_float(tint_value),
         }
+        if temp_key and temp_key != "ColorTemperature":
+            logging.info(f"PTGui metadata: using '{temp_key}' as whitepoint_temperature for {source_file}")
         return {k: v for k, v in values.items() if v is not None}
     except Exception as e:
         logging.warning(f"Failed to read PTGui metadata from {source_file}: {e}")
@@ -842,7 +875,7 @@ def process_with_libraw(
     if theta_z1_mode:
         purpose = "LibRaw(THETA_Z1_REC2020_709)"
     else:
-        purpose = "LibRaw(CHJ2)" if chj2_mode else "LibRaw"
+        purpose = "LibRaw(IDT)" if chj2_mode else "LibRaw"
     if not run_command(dcraw_cmd, purpose, should_abort=should_abort):
         return None
 
