@@ -77,6 +77,8 @@ class WorkerThread(QThread):
         chj2_ocioz_path=None,
         idt_backend_pref=None,
         idt_nuke_exe=None,
+        idt_output_format="exr",
+        idt_output_bit_depth="16",
         nuke_merge_ocio_path=None,
     ):
         super().__init__()
@@ -97,6 +99,8 @@ class WorkerThread(QThread):
         self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
         self.idt_backend_pref = idt_backend_pref
         self.idt_nuke_exe = idt_nuke_exe
+        self.idt_output_format = self._normalize_idt_output_format(idt_output_format)
+        self.idt_output_bit_depth = self._normalize_idt_bit_depth(idt_output_bit_depth, self.idt_output_format)
         self.nuke_merge_ocio_path = Path(nuke_merge_ocio_path) if nuke_merge_ocio_path else None
         self._abort = False
         self._template_warning_shown = False
@@ -106,6 +110,30 @@ class WorkerThread(QThread):
         self.ocio_working_space = (
             os.environ.get("K_HDRI_OCIO_WORKING_SPACE", self.ocio_output_space) or self.ocio_output_space
         ).strip()
+
+    @staticmethod
+    def _normalize_idt_output_format(value):
+        fmt = str(value or "exr").strip().lower()
+        if fmt in ("tif", "tiff"):
+            return "tiff"
+        return "exr"
+
+    @staticmethod
+    def _normalize_idt_bit_depth(value, output_format):
+        text = str(value or "16").strip().lower()
+        if text in ("32", "32f", "float", "32-bit", "32-bit float", "32 bit float"):
+            return "32"
+        if output_format == "exr":
+            return "16"
+        return "16"
+
+    def _idt_output_suffix(self):
+        return ".exr" if self.idt_output_format == "exr" else ".tiff"
+
+    def _idt_output_label(self):
+        if self.idt_output_format == "exr":
+            return "EXR 16-bit half" if self.idt_output_bit_depth == "16" else "EXR 32-bit float"
+        return "TIFF 16-bit" if self.idt_output_bit_depth == "16" else "TIFF 32-bit float"
 
     def request_abort(self):
         self._abort = True
@@ -200,7 +228,7 @@ class WorkerThread(QThread):
             exr_path.with_name(f"{base}.tif"),
         ]
 
-        if exr_path.parent.name.startswith("step2_exr_"):
+        if exr_path.parent.name.startswith("step2_exr_") or exr_path.parent.name.startswith("step2_tiff_"):
             step1_dir = exr_path.parent.parent / "step1_tiff"
             candidates.extend([
                 step1_dir / f"{base}_raw.tiff",
@@ -221,6 +249,7 @@ class WorkerThread(QThread):
         if (
             source_parent.name == "step1_tiff"
             or source_parent.name.startswith("step2_exr_")
+            or source_parent.name.startswith("step2_tiff_")
             or source_parent.name.startswith("step3_")
         ):
             source_parent = source_parent.parent
@@ -239,8 +268,6 @@ class WorkerThread(QThread):
 
     def _resolve_idt_tool(self):
         pref = (self.idt_backend_pref or os.environ.get("K_HDRI_IDT_TOOL", "pyocio")).strip().lower()
-        oiiotool_path = shutil.which("oiiotool")
-        ocioconvert_path = shutil.which("ocioconvert")
         has_pyocio = self._can_use_pyocio()
         nuke_exe = None
         if self.idt_nuke_exe and Path(self.idt_nuke_exe).is_file():
@@ -255,28 +282,14 @@ class WorkerThread(QThread):
                 return "nuke", nuke_exe
             return "missing_nuke", None
 
-        if pref in ("oiiotool", "oiio"):
-            if oiiotool_path:
-                return "oiiotool", oiiotool_path
-            return "missing_oiiotool", None
-
         if pref in ("pyocio", "python"):
             if has_pyocio:
                 return "pyocio", None
             return "missing_pyocio", None
 
-        if pref in ("ocio", "ocioconvert"):
-            if not ocioconvert_path:
-                return "missing_ocio", None
-            return "ocio", ocioconvert_path
-
         if pref in ("auto", ""):
             if has_pyocio:
                 return "pyocio", None
-            if oiiotool_path:
-                return "oiiotool", oiiotool_path
-            if ocioconvert_path:
-                return "ocio", ocioconvert_path
             if nuke_exe:
                 return "nuke", nuke_exe
             return "missing_all", None
@@ -360,52 +373,10 @@ class WorkerThread(QThread):
 
         return True, ""
 
-    def _run_oiiotool(self, oiiotool_path, ocioz_path, input_tiff, ocio_in, output_exr):
-        output_exr.parent.mkdir(exist_ok=True)
-        cmd = [
-            oiiotool_path,
-            str(input_tiff),
-            "--colorconfig",
-            str(ocioz_path),
-            "--colorconvert",
-            ocio_in,
-            self.ocio_output_space,
-            "-d",
-            "half",
-            "--compression",
-            "zip",
-            "--metamerge",
-            "-o",
-            str(output_exr),
-        ]
-        return run_command(
-            cmd,
-            f"oiiotool(IDT→{self.ocio_output_space} EXR)",
-            should_abort=self.is_aborted,
-        )
-
-    def _run_ocioconvert(self, ocioconvert_path, ocioz_path, input_tiff, ocio_in, output_exr):
-        output_exr.parent.mkdir(exist_ok=True)
-        env = os.environ.copy()
-        env["OCIO"] = str(ocioz_path)
-        cmd = [
-            ocioconvert_path,
-            str(input_tiff),
-            ocio_in,
-            str(output_exr),
-            self.ocio_output_space,
-        ]
-        return run_command(
-            cmd,
-            f"ocioconvert(IDT→{self.ocio_output_space} EXR)",
-            env=env,
-            should_abort=self.is_aborted,
-        )
-
-    def _run_pyocio(self, ocioz_path, input_tiff, ocio_in, output_exr):
+    def _run_pyocio(self, ocioz_path, input_tiff, ocio_in, output_path):
         import OpenImageIO as oiio
 
-        output_exr.parent.mkdir(exist_ok=True)
+        output_path.parent.mkdir(exist_ok=True)
 
         src = oiio.ImageBuf(str(input_tiff))
         src_initialized = src.initialized() if callable(src.initialized) else src.initialized
@@ -438,15 +409,18 @@ class WorkerThread(QThread):
         except Exception:
             pass
 
-        # Match Nuke output intent: ACEScg EXR with half precision.
-        dst.set_write_format(oiio.HALF)
+        if self.idt_output_format == "exr":
+            dst.set_write_format(oiio.HALF if self.idt_output_bit_depth == "16" else oiio.FLOAT)
+        else:
+            dst.set_write_format(oiio.UINT16 if self.idt_output_bit_depth == "16" else oiio.FLOAT)
         try:
-            dst.specmod().attribute("compression", "zip")
+            compression = "zip" if self.idt_output_format == "exr" else "none"
+            dst.specmod().attribute("compression", compression)
         except Exception:
             pass
-        if not dst.write(str(output_exr)):
+        if not dst.write(str(output_path)):
             err = dst.geterror()
-            self.progress_update.emit(f"⚠ OIIO write error: {err or output_exr}")
+            self.progress_update.emit(f"⚠ OIIO write error: {err or output_path}")
             return False
 
         return True
@@ -498,14 +472,13 @@ class WorkerThread(QThread):
 
     def _get_step2_export_dir(self, export_dir, idt_tool=None):
         suffix = self._get_step2_export_suffix(idt_tool)
-        return Path(export_dir) / f"step2_exr_{suffix}"
+        format_prefix = "tiff" if self.idt_output_format == "tiff" else "exr"
+        return Path(export_dir) / f"step2_{format_prefix}_{suffix}"
 
     def _get_step2_export_suffix(self, idt_tool=None):
         name = (idt_tool or "").strip().lower()
         suffix_map = {
-            "oiiotool": "oiiotool",
             "pyocio": "pyocio",
-            "ocio": "ocioconvert",
             "nuke": "nuke",
         }
         if name in suffix_map:
@@ -524,6 +497,7 @@ class WorkerThread(QThread):
         if (
             path.name == "step1_tiff"
             or path.name.startswith("step2_exr_")
+            or path.name.startswith("step2_tiff_")
             or path.name.startswith("step3_")
         ):
             parent = path.parent
@@ -678,7 +652,7 @@ class WorkerThread(QThread):
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
 
-            # Stage 2: IDT (optional) + EXIF copy
+            # Stage 2: IDT (CHJ2) or metadata copy (non-CHJ2)
             if self.run_step2 and self.chj2_mode:
                 self._check_abort()
                 if not self.chj2_ocioz_path or not self.chj2_ocioz_path.is_file():
@@ -689,30 +663,23 @@ class WorkerThread(QThread):
                 if idt_tool == "missing_nuke":
                     self.finished.emit(False, "Nuke backend が選択されていますが、Nuke 実行ファイルが見つかりません。")
                     return
-                if idt_tool == "missing_oiiotool":
-                    self.finished.emit(False, "K_HDRI_IDT_TOOL=oiiotool ですが oiiotool が見つかりません。")
-                    return
-                if idt_tool == "missing_ocio":
-                    self.finished.emit(False, "K_HDRI_IDT_TOOL=ocio but ocioconvert not found in PATH")
-                    return
                 if idt_tool == "missing_pyocio":
                     self.finished.emit(False, "K_HDRI_IDT_TOOL=pyocio but OpenImageIO is not available")
                     return
                 if idt_tool in ("missing_all", "missing_pref"):
                     self.finished.emit(
                         False,
-                        "IDT backend が見つかりません。oiiotool / OpenImageIO(Python) / ocioconvert のいずれかを利用可能にしてください。",
+                        "IDT backend が見つかりません。OpenImageIO(Python) もしくは Nuke を利用可能にしてください。",
                     )
                     return
 
                 tool_label_map = {
-                    "oiiotool": "oiiotool",
                     "pyocio": "OpenImageIO(Python)",
-                    "ocio": "ocioconvert",
                     "nuke": "Nuke",
                 }
                 tool_label = tool_label_map.get(idt_tool, idt_tool)
                 self.progress_update.emit(f"\nStep 2/3: IDT 適用 ({tool_label})")
+                self.progress_update.emit(f"  出力設定: {self._idt_output_label()}")
 
                 model_to_ocio = {
                     "X-E5": "Fujifilm X-E5",
@@ -728,29 +695,22 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"[{i}/{len(raw_items)}] 検出カメラ: {model} / ファイル: {source_path.name}")
 
                     ocio_in = model_to_ocio.get(model)
-                    # Always keep raw TIFF and copy EXIF (same as non-CHJ2)
-                    if source_path != tiff_path:
-                        self.progress_update.emit(f"  EXIF コピー: {source_path.name} → {tiff_path.name}")
-                        run_exiftool(self.config, source_path, tiff_path)
-
                     if not ocio_in:
                         self.finished.emit(False, f"Step 2 failed: 未対応カメラモデルのためIDTを適用できません: '{model}' ({source_path.name})")
                         return
                     else:
                         step2_export_dir = self._get_step2_export_dir(export_dir, idt_tool)
                         step2_export_dir.mkdir(parents=True, exist_ok=True)
-                        acescg_exr = step2_export_dir / f"{source_path.stem}_ACEScg.exr"
+                        acescg_output = step2_export_dir / f"{source_path.stem}_ACEScg{self._idt_output_suffix()}"
                         self.progress_update.emit(
-                            f"IDT適用: {ocio_in} -> {self.ocio_output_space} EXR 出力: {acescg_exr.name}"
+                            f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({self._idt_output_label()})"
                         )
 
-                        if acescg_exr.exists():
-                            acescg_exr.unlink()
+                        if acescg_output.exists():
+                            acescg_output.unlink()
 
-                        if idt_tool == "oiiotool":
-                            ok = self._run_oiiotool(tool_path, self.chj2_ocioz_path, tiff_path, ocio_in, acescg_exr)
-                        elif idt_tool == "pyocio":
-                            ok = self._run_pyocio(self.chj2_ocioz_path, tiff_path, ocio_in, acescg_exr)
+                        if idt_tool == "pyocio":
+                            ok = self._run_pyocio(self.chj2_ocioz_path, tiff_path, ocio_in, acescg_output)
                         elif idt_tool == "nuke":
                             nuke_cmd = [
                                 tool_path,
@@ -758,19 +718,24 @@ class WorkerThread(QThread):
                                 str(Path(__file__).absolute().parent / "nuke_apply_idt.py"),
                                 self.ocio_working_space,
                                 self.ocio_output_space,
+                                "--format",
+                                self.idt_output_format,
+                                "--bit-depth",
+                                self.idt_output_bit_depth,
                                 str(tiff_path),
                                 ocio_in,
-                                str(acescg_exr),
+                                str(acescg_output),
                             ]
                             ok = run_command(
                                 nuke_cmd,
-                                "Nuke(IDT→ACEScg EXR)",
+                                f"Nuke(IDT→{self.ocio_output_space} {self._idt_output_label()})",
                                 capture_output=False,
                                 isolate_qt=True,
                                 should_abort=self.is_aborted,
                             )
                         else:
-                            ok = self._run_ocioconvert(tool_path, self.chj2_ocioz_path, tiff_path, ocio_in, acescg_exr)
+                            self.finished.emit(False, f"Step 2 failed: unsupported IDT backend '{idt_tool}'")
+                            return
 
                         if not ok:
                             if self.is_aborted():
@@ -779,8 +744,8 @@ class WorkerThread(QThread):
                             return
 
                         # EXR has no native EXIF container; rely on conversion-time metadata merge.
-                        if not acescg_exr.exists():
-                            self.finished.emit(False, f"Step 2 failed: EXR が作成されませんでした ({acescg_exr.name})")
+                        if not acescg_output.exists():
+                            self.finished.emit(False, f"Step 2 failed: 出力が作成されませんでした ({acescg_output.name})")
                             return
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
@@ -978,7 +943,7 @@ class WorkerThread(QThread):
                 else:
                     output_lines.append("  - TIFF")
             if self.run_step2 and self.chj2_mode:
-                output_lines.append("  - ACEScg EXR (IDT適用済み)")
+                output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
 
@@ -1141,6 +1106,20 @@ class MainWindow(QMainWindow):
         self.nuke_combo = QComboBox()
         self.nuke_combo.setEnabled(False)
         ocio_layout_v.addWidget(self.nuke_combo)
+
+        idt_output_format_label = QLabel("出力フォーマット")
+        ocio_layout_v.addWidget(idt_output_format_label)
+        self.idt_output_format_combo = QComboBox()
+        self.idt_output_format_combo.addItem("EXR", "exr")
+        self.idt_output_format_combo.addItem("TIFF", "tiff")
+        self.idt_output_format_combo.currentIndexChanged.connect(self.on_idt_output_format_changed)
+        ocio_layout_v.addWidget(self.idt_output_format_combo)
+
+        idt_output_bit_depth_label = QLabel("出力ビット深度")
+        ocio_layout_v.addWidget(idt_output_bit_depth_label)
+        self.idt_output_bit_depth_combo = QComboBox()
+        ocio_layout_v.addWidget(self.idt_output_bit_depth_combo)
+        self._refresh_idt_output_bit_depth_options()
 
         # Display OCIO path
         self.ocio_display_label = QLabel(
@@ -1339,14 +1318,12 @@ class MainWindow(QMainWindow):
     def populate_nuke_versions(self):
         """Populate selectable IDT backends (pyocio default, with optional Nuke)."""
         self.nuke_combo.clear()
-        oiiotool_path = shutil.which("oiiotool")
         has_pyoiio = False
         try:
             import OpenImageIO  # noqa: F401
             has_pyoiio = True
         except Exception:
             has_pyoiio = False
-        ocioconvert_path = shutil.which("ocioconvert")
         nuke_versions = self.config.find_nuke_versions()
 
         preferred_index = -1
@@ -1354,14 +1331,6 @@ class MainWindow(QMainWindow):
         if has_pyoiio:
             self.nuke_combo.addItem("OpenImageIO Python binding", "pyocio")
             preferred_index = 0
-        if oiiotool_path:
-            self.nuke_combo.addItem(f"oiiotool: {oiiotool_path}", "oiiotool")
-            if preferred_index < 0:
-                preferred_index = self.nuke_combo.count() - 1
-        if ocioconvert_path:
-            self.nuke_combo.addItem(f"ocioconvert: {ocioconvert_path}", "ocio")
-            if preferred_index < 0:
-                preferred_index = self.nuke_combo.count() - 1
         for version_name, exe_path in nuke_versions.items():
             self.nuke_combo.addItem(f"{version_name} (Nuke IDT)", f"nuke::{exe_path}")
             if preferred_index < 0:
@@ -1369,7 +1338,7 @@ class MainWindow(QMainWindow):
 
         if self.nuke_combo.count() == 0:
             self.nuke_combo.addItem("IDT backend not found", None)
-            self.log_text.append("⚠ 警告: oiiotool / OpenImageIO / ocioconvert が見つかりません")
+            self.log_text.append("⚠ 警告: OpenImageIO(Python) / Nuke backend が見つかりません")
             preferred_index = 0
 
         self.nuke_combo.setCurrentIndex(preferred_index)
@@ -1395,6 +1364,24 @@ class MainWindow(QMainWindow):
         else:
             self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
         self.update_step_sections_enabled()
+
+    def on_idt_output_format_changed(self):
+        self._refresh_idt_output_bit_depth_options()
+
+    def _refresh_idt_output_bit_depth_options(self):
+        selected_format = self.idt_output_format_combo.currentData()
+        selected_depth = self.idt_output_bit_depth_combo.currentData()
+        self.idt_output_bit_depth_combo.blockSignals(True)
+        self.idt_output_bit_depth_combo.clear()
+        if selected_format == "tiff":
+            self.idt_output_bit_depth_combo.addItem("16-bit integer", "16")
+            self.idt_output_bit_depth_combo.addItem("32-bit float", "32")
+        else:
+            self.idt_output_bit_depth_combo.addItem("16-bit half", "16")
+            self.idt_output_bit_depth_combo.addItem("32-bit float", "32")
+        idx = self.idt_output_bit_depth_combo.findData(selected_depth)
+        self.idt_output_bit_depth_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.idt_output_bit_depth_combo.blockSignals(False)
 
     def _create_step_toggle(self, step_name):
         button = QPushButton("OFF")
@@ -1454,12 +1441,97 @@ class MainWindow(QMainWindow):
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
         self.nuke_combo.setEnabled(step2_enabled)
+        self.idt_output_format_combo.setEnabled(step2_enabled)
+        self.idt_output_bit_depth_combo.setEnabled(step2_enabled)
         self.ocio_display_label.setEnabled(step2_enabled)
         self.stitch_engine_combo.setEnabled(run_step3)
         self.stitch_note_label.setEnabled(run_step3)
         ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
         self.ptgui_template_override_input.setEnabled(run_step3 and ptgui_selected)
         self.ptgui_template_override_browse_btn.setEnabled(run_step3 and ptgui_selected)
+
+    def _has_detectable_metadata(self, file_path):
+        exiftool_path = self.config.exiftool
+        if isinstance(exiftool_path, Path):
+            if not exiftool_path.is_file():
+                return True
+            exiftool_cmd = str(exiftool_path)
+        else:
+            found = shutil.which(str(exiftool_path))
+            if not found:
+                return True
+            exiftool_cmd = found
+
+        cmd = [
+            exiftool_cmd,
+            "-s",
+            "-s",
+            "-s",
+            "-CameraModelName",
+            "-Model",
+            "-Make",
+            "-LensModel",
+            "-FocalLength",
+            "-ExposureTime",
+            "-FNumber",
+            "-ISO",
+            "-DateTimeOriginal",
+            str(file_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except Exception:
+            return True
+        if proc.returncode != 0:
+            return True
+        values = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        return bool(values)
+
+    def _confirm_step2_metadata(self, process_input_dir):
+        tiff_files = sorted(
+            [f for f in Path(process_input_dir).rglob("*") if f.suffix.lower() in (".tif", ".tiff")],
+            key=lambda p: str(p),
+        )
+        if not tiff_files:
+            return True
+
+        missing = [p for p in tiff_files if not self._has_detectable_metadata(p)]
+        if not missing:
+            return True
+
+        preview_limit = 8
+        preview_lines = []
+        for path in missing[:preview_limit]:
+            try:
+                preview_lines.append(f"- {path.relative_to(Path(process_input_dir))}")
+            except Exception:
+                preview_lines.append(f"- {path}")
+        omitted = len(missing) - preview_limit
+        if omitted > 0:
+            preview_lines.append(f"... and {omitted} more")
+
+        message = (
+            "Some TIFF files do not appear to contain camera/exposure metadata.\n"
+            "Step2 IDT may fail to resolve camera IDT correctly.\n\n"
+            "Files:\n"
+            + "\n".join(preview_lines)
+            + "\n\nProceed anyway?"
+        )
+        reply = QMessageBox.question(
+            self,
+            "Metadata Warning",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def start_processing(self):
         """Start the HDRI creation process."""
@@ -1509,6 +1581,8 @@ class MainWindow(QMainWindow):
 
         idt_backend_pref = None
         idt_nuke_exe = None
+        idt_output_format = "exr"
+        idt_output_bit_depth = "16"
         if run_step2 and apply_ocio:
             selected = self.nuke_combo.currentData()
             if selected is None:
@@ -1524,8 +1598,6 @@ class MainWindow(QMainWindow):
             else:
                 idt_backend_pref = str(selected).strip().lower()
 
-            oiiotool_path = shutil.which("oiiotool")
-            ocioconvert_path = shutil.which("ocioconvert")
             has_pyocio = False
             if idt_backend_pref in ("pyocio", "python", "auto", ""):
                 try:
@@ -1540,30 +1612,25 @@ class MainWindow(QMainWindow):
                     "Nuke backend が選択されていますが、Nuke 実行ファイルが見つかりません。"
                 )
                 return
-            if idt_backend_pref in ("oiiotool", "oiio") and not oiiotool_path:
-                QMessageBox.critical(
-                    self, "IDT Tool Error",
-                    "oiiotool backend が選択されていますが、oiiotool が見つかりません。"
-                )
-                return
-            if idt_backend_pref in ("ocio", "ocioconvert") and not ocioconvert_path:
-                QMessageBox.critical(
-                    self, "OCIO Error",
-                    "ocioconvert backend が選択されていますが、ocioconvert が見つかりません。"
-                )
-                return
             if idt_backend_pref in ("pyocio", "python") and not has_pyocio:
                 QMessageBox.critical(
                     self, "OCIO Error",
                     "OpenImageIO Python backend が選択されていますが、OpenImageIO が利用できません。"
                 )
                 return
-            if idt_backend_pref in ("auto", "") and not (oiiotool_path or has_pyocio or ocioconvert_path):
+            if idt_backend_pref in ("auto", "") and not (has_pyocio or (idt_nuke_exe and Path(idt_nuke_exe).is_file())):
                 QMessageBox.critical(
                     self, "IDT Tool Error",
-                    "IDT backend が見つかりません。oiiotool / OpenImageIO / ocioconvert のいずれかを利用可能にしてください。"
+                    "IDT backend が見つかりません。OpenImageIO(Python) もしくは Nuke を利用可能にしてください。"
                 )
                 return
+
+            idt_output_format = str(self.idt_output_format_combo.currentData() or "exr").strip().lower()
+            idt_output_bit_depth = str(self.idt_output_bit_depth_combo.currentData() or "16").strip()
+            if idt_output_format not in ("exr", "tiff"):
+                idt_output_format = "exr"
+            if idt_output_bit_depth not in ("16", "32"):
+                idt_output_bit_depth = "16"
 
         # Validate darktable if selected
         if workflow == "darktable":
@@ -1576,6 +1643,13 @@ class MainWindow(QMainWindow):
             color_suffix = "raw"
 
         if run_step3 and stitch_engine == "ptgui":
+            if run_step2 and apply_ocio and idt_output_format != "exr":
+                QMessageBox.warning(
+                    self,
+                    "Step 3 実行不可",
+                    "PTGui スティッチは Step2 の EXR 出力が必要です。Step2 出力フォーマットを EXR に変更してください。",
+                )
+                return
             if run_step1 and workflow == "darktable" and not apply_ocio:
                 QMessageBox.warning(
                     self,
@@ -1665,6 +1739,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "必須ツール未検出", message)
             return
 
+        # Step2-only workflows depend on existing TIFF metadata for camera model / exposure.
+        if run_step2 and apply_ocio and (not run_step1):
+            if not self._confirm_step2_metadata(process_input_dir):
+                if self.log_handler:
+                    logging.getLogger().addHandler(self.log_handler)
+                return
+
         # Disable UI during processing
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -1686,6 +1767,9 @@ class MainWindow(QMainWindow):
         self.log_text.append(f"実行ステップ: {', '.join(step_labels)}\n")
         if run_step2 and apply_ocio:
             self.log_text.append(f"IDT backend: {self.nuke_combo.currentText()}\n")
+            depth_label = self.idt_output_bit_depth_combo.currentText()
+            fmt_label = self.idt_output_format_combo.currentText()
+            self.log_text.append(f"IDT output: {fmt_label} / {depth_label}\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
@@ -1719,6 +1803,8 @@ class MainWindow(QMainWindow):
             chj2_ocioz_path=ocioz_path,
             idt_backend_pref=idt_backend_pref,
             idt_nuke_exe=idt_nuke_exe,
+            idt_output_format=idt_output_format,
+            idt_output_bit_depth=idt_output_bit_depth,
             nuke_merge_ocio_path=nuke_merge_ocio_path,
         )
         self.worker.progress_update.connect(self.update_progress)

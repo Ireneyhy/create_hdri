@@ -2,13 +2,15 @@
 """Nuke headless OCIO conversion for CHJ2 ingestion.
 
 Usage (called via `NukeXX.X -t`):
-  nuke_apply_idt.py <working_space> <ocio_out> <input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]
+  nuke_apply_idt.py <working_space> <ocio_out> [--format exr|tiff] [--bit-depth 16|32]
+                    <input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]
 
 Where <output> can be .exr or .tif/.tiff. The file extension determines the writer.
+`--format` / `--bit-depth` set default writer intent and are applied per write node.
 
 - Sets Nuke Root to OCIO custom config.
 - Reads input with explicit colorspace.
-- Converts to output colorspace (default ACES2065-1 / AP0) and writes EXR.
+- Converts to output colorspace and writes EXR or TIFF.
 
 Notes:
 - This script is designed for determinism and simple automation.
@@ -25,9 +27,9 @@ except Exception as e:
 
 
 def main(argv):
-    if len(argv) < 6 or ((len(argv) - 3) % 3) != 0:
+    if len(argv) < 6:
         raise SystemExit(
-            "Usage: nuke_apply_idt.py <working_space> <ocio_out> "
+            "Usage: nuke_apply_idt.py <working_space> <ocio_out> [--format exr|tiff] [--bit-depth 16|32] "
             "<input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]"
         )
 
@@ -35,7 +37,34 @@ def main(argv):
                   "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz")
     working = argv[1]
     ocio_out = argv[2]
-    triplets = argv[3:]
+    default_format = "exr"
+    bit_depth = "16"
+    idx = 3
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--format":
+            if idx + 1 >= len(argv):
+                raise SystemExit("Missing value for --format (expected exr|tiff)")
+            value = str(argv[idx + 1]).strip().lower()
+            if value in ("tif", "tiff"):
+                default_format = "tiff"
+            elif value == "exr":
+                default_format = "exr"
+            else:
+                raise SystemExit(f"Unsupported --format value: {value} (use exr|tiff)")
+            idx += 2
+            continue
+        if token == "--bit-depth":
+            if idx + 1 >= len(argv):
+                raise SystemExit("Missing value for --bit-depth (expected 16|32)")
+            value = str(argv[idx + 1]).strip()
+            if value not in ("16", "32"):
+                raise SystemExit(f"Unsupported --bit-depth value: {value} (use 16|32)")
+            bit_depth = value
+            idx += 2
+            continue
+        break
+    triplets = argv[idx:]
 
     if not ocioz_path.exists():
         raise SystemExit(f"OCIOZ not found: {ocioz_path}")
@@ -83,8 +112,9 @@ def main(argv):
         ext = out_path.suffix.lower()
         if ext == ".exr":
             write["file_type"].setValue("exr")
+            datatype = "16 bit half" if bit_depth == "16" else "32 bit float"
             for k, v in (
-                ("datatype", "16 bit half"),
+                ("datatype", datatype),
                 ("compression", "Zip (1 scanline)"),
                 ("metadata", "all metadata"),  # Preserve all metadata from input
             ):
@@ -95,8 +125,9 @@ def main(argv):
                         pass
         elif ext in (".tif", ".tiff"):
             write["file_type"].setValue("tiff")
+            datatype = "16 bit" if bit_depth == "16" else "32 bit float"
             for k, v in (
-                ("datatype", "16 bit"),
+                ("datatype", datatype),
                 ("compression", "none"),
             ):
                 if write.knob(k):
@@ -105,6 +136,8 @@ def main(argv):
                     except Exception:
                         pass
         else:
+            if default_format == "tiff":
+                raise SystemExit(f"Unsupported output extension: {ext} (use .tif/.tiff)")
             raise SystemExit(f"Unsupported output extension: {ext} (use .exr or .tif/.tiff)")
 
         # Read node performs the IDT into the working space.
