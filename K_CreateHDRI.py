@@ -743,10 +743,18 @@ class WorkerThread(QThread):
                             self.finished.emit(False, f"Step 2 failed: {tool_label} によるIDT変換に失敗しました ({source_path.name})")
                             return
 
-                        # EXR has no native EXIF container; rely on conversion-time metadata merge.
                         if not acescg_output.exists():
                             self.finished.emit(False, f"Step 2 failed: 出力が作成されませんでした ({acescg_output.name})")
                             return
+
+                        # For TIFF outputs, enforce full EXIF copy after color conversion
+                        # so tags like ColorTemperature survive backend differences.
+                        if self.idt_output_format == "tiff":
+                            exif_source = source_path if Path(source_path).is_file() else tiff_path
+                            self.progress_update.emit(
+                                f"  EXIF コピー: {Path(exif_source).name} → {acescg_output.name}"
+                            )
+                            run_exiftool(self.config, str(exif_source), str(acescg_output))
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
             elif self.run_step2:
