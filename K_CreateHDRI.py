@@ -424,9 +424,6 @@ class WorkerThread(QThread):
         try:
             compression = "zip" if self.idt_output_format == "exr" else "none"
             dst.specmod().attribute("compression", compression)
-            # Help downstream DCCs: explicitly tag the resulting colorspace.
-            # Otherwise readers may assume linear/sRGB and apply the wrong view.
-            dst.specmod().attribute("oiio:ColorSpace", self.ocio_output_space)
         except Exception:
             pass
         if not dst.write(str(output_path)):

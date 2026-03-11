@@ -847,16 +847,8 @@ def process_with_libraw(
 
     theta_z1_mode = _is_theta_z1_model(camera_model)
     output_space = "8" if theta_z1_mode else "0"
-    # IMPORTANT: For CHJ2 ingestion we want the intermediate TIFF to be scene-linear.
-    # The camera IDT (applied later in Nuke/OIIO) expects linearized sensor RGB.
-    # If we bake a display gamma here (e.g. 2.4/12.92), the subsequent IDT can yield
-    # odd RGB/HSV behavior and apparent clamping.
-    if chj2_mode:
-        gamma_power = "1"
-        gamma_toe = "1"
-    else:
-        gamma_power = "2.222" if theta_z1_mode else "2.4"
-        gamma_toe = "4.5" if theta_z1_mode else "12.92"
+    gamma_power = "2.222" if theta_z1_mode else "2.4"
+    gamma_toe = "4.5" if theta_z1_mode else "12.92"
 
     dcraw_cmd = [
         str(config.dcraw),
