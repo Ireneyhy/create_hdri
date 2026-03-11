@@ -767,14 +767,13 @@ class WorkerThread(QThread):
                             self.finished.emit(False, f"Step 2 failed: 出力が作成されませんでした ({acescg_output.name})")
                             return
 
-                        # For TIFF outputs, enforce full EXIF copy after color conversion
-                        # so tags like ColorTemperature survive backend differences.
-                        if self.idt_output_format == "tiff":
-                            exif_source = source_path if Path(source_path).is_file() else tiff_path
-                            self.progress_update.emit(
-                                f"  EXIF コピー: {Path(exif_source).name} → {acescg_output.name}"
-                            )
-                            run_exiftool(self.config, str(exif_source), str(acescg_output))
+                        # Re-copy metadata after color conversion so downstream tools
+                        # can read consistent camera tags from both TIFF and EXR outputs.
+                        exif_source = source_path if Path(source_path).is_file() else tiff_path
+                        self.progress_update.emit(
+                            f"  EXIF コピー: {Path(exif_source).name} → {acescg_output.name}"
+                        )
+                        run_exiftool(self.config, str(exif_source), str(acescg_output))
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
             elif self.run_step2:
@@ -1039,7 +1038,6 @@ class MainWindow(QMainWindow):
         self.ptgui_xe5_sun_template_path = self._build_ptgui_sun_template_path()
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
-        self._auto_set_sun_outputs = False
         self._auto_set_path_steps = False
         self.worker = None
         self.log_handler = None
@@ -1379,15 +1377,6 @@ class MainWindow(QMainWindow):
                 self.step2_only_checkbox.setChecked(False)
         self.update_step_sections_enabled()
 
-    def _set_idt_output_selection(self, output_format, bit_depth):
-        fmt_idx = self.idt_output_format_combo.findData(output_format)
-        if fmt_idx >= 0:
-            self.idt_output_format_combo.setCurrentIndex(fmt_idx)
-        self._refresh_idt_output_bit_depth_options()
-        depth_idx = self.idt_output_bit_depth_combo.findData(bit_depth)
-        if depth_idx >= 0:
-            self.idt_output_bit_depth_combo.setCurrentIndex(depth_idx)
-
     def on_input_path_changed(self, text):
         path_value = str(text or "").strip()
         detected_mode = self._detect_merge_input_mode(path_value)
@@ -1401,14 +1390,6 @@ class MainWindow(QMainWindow):
             if ptgui_index >= 0 and self.stitch_engine_combo.currentData() != "ptgui":
                 self.stitch_engine_combo.setCurrentIndex(ptgui_index)
             self._auto_set_path_steps = True
-
-        if detected_mode == "sun":
-            self._set_idt_output_selection("tiff", "32")
-            self._auto_set_sun_outputs = True
-            self.stitch_note_label.setText("※ Sun merge 入力を検出: Step2 は TIFF 32-bit を使用します。")
-        elif detected_mode == "bracket":
-            self._set_idt_output_selection("tiff", "32")
-            self._auto_set_sun_outputs = False
             self.on_stitch_engine_changed()
         else:
             if self._auto_set_path_steps:
@@ -1417,15 +1398,12 @@ class MainWindow(QMainWindow):
                 if self.step3_only_checkbox.isChecked():
                     self.step3_only_checkbox.setChecked(False)
                 self._auto_set_path_steps = False
-            if self._auto_set_sun_outputs:
-                self._set_idt_output_selection("exr", "16")
-                self._auto_set_sun_outputs = False
             self.on_stitch_engine_changed()
 
     def on_stitch_engine_changed(self):
         stitch_engine = self.stitch_engine_combo.currentData()
         if self._is_sun_merge_input_path(self.dir_input.text().strip()):
-            self.stitch_note_label.setText("※ Sun merge 入力を検出: Step2 は TIFF 32-bit を使用します。")
+            self.stitch_note_label.setText("※ Sun merge 入力を検出: Sun 用PTGuiテンプレートを使用します。")
         elif stitch_engine == "nuke_merge":
             self.stitch_note_label.setText("※ Nuke Merge は THETA Z1 の Step1 出力 *_rec2020.tiff を使用します。")
         else:
@@ -1718,17 +1696,6 @@ class MainWindow(QMainWindow):
                 idt_output_format = "exr"
             if idt_output_bit_depth not in ("16", "32"):
                 idt_output_bit_depth = "16"
-
-            # Merge auto policy: default Step2 output is 32-bit TIFF.
-            if merge_input_mode in ("sun", "bracket"):
-                idt_output_format = "tiff"
-                idt_output_bit_depth = "32"
-                fmt_idx = self.idt_output_format_combo.findData("tiff")
-                if fmt_idx >= 0:
-                    self.idt_output_format_combo.setCurrentIndex(fmt_idx)
-                depth_idx = self.idt_output_bit_depth_combo.findData("32")
-                if depth_idx >= 0:
-                    self.idt_output_bit_depth_combo.setCurrentIndex(depth_idx)
 
         # Validate darktable if selected
         if workflow == "darktable":
