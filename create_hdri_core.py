@@ -550,6 +550,7 @@ def run_ptgui_stitch(
     project_template=None,
     should_abort=None,
     image_metadata_by_filename=None,
+    prevent_overwrite=False,
 ):
     """Run PTGui stitch for a list of input images.
 
@@ -568,6 +569,27 @@ def run_ptgui_stitch(
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
     project_path = export_dir / f"{export_dir.parent.name}.pts"
+
+    if prevent_overwrite:
+        ext = f".{str(output_ext or 'exr').lower().lstrip('.')}"
+        existing_outputs = sorted(
+            [p for p in export_dir.iterdir() if p.is_file() and p.suffix.lower() == ext],
+            key=lambda p: p.stat().st_mtime,
+            reverse=False,
+        )
+        for output_path in existing_outputs:
+            # Keep already-archived files untouched.
+            if re.search(r"_prev\d{3}$", output_path.stem):
+                continue
+            idx = 1
+            while True:
+                archived = output_path.with_name(f"{output_path.stem}_prev{idx:03d}{output_path.suffix}")
+                if not archived.exists():
+                    break
+                idx += 1
+            output_path.rename(archived)
+            logging.info(f"PTGui output archived to avoid overwrite: {output_path.name} -> {archived.name}")
+
     cmd_create_base = [
         ptgui_exe,
         "-createproject",

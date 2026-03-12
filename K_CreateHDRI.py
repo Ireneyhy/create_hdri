@@ -483,6 +483,51 @@ class WorkerThread(QThread):
         format_prefix = "tiff" if self.idt_output_format == "tiff" else "exr"
         return Path(export_dir) / f"step2_{format_prefix}_{suffix}"
 
+    def _prepare_step2_export_dir(self, export_dir, idt_tool=None):
+        """Create a new Step2 directory for this run to avoid overwriting prior outputs."""
+        base_dir = self._get_step2_export_dir(export_dir, idt_tool)
+        if not base_dir.exists():
+            base_dir.mkdir(parents=True, exist_ok=False)
+            return base_dir
+
+        idx = 1
+        while True:
+            candidate = base_dir.parent / f"{base_dir.name}_{idx:03d}"
+            if not candidate.exists():
+                candidate.mkdir(parents=True, exist_ok=False)
+                return candidate
+            idx += 1
+
+    def _find_latest_step2_export_dir(self, export_dir, idt_tool=None):
+        """Find the newest matching Step2 directory for current output format."""
+        export_root = self._normalize_export_root(export_dir)
+        export_root = Path(export_root)
+        if not export_root.is_dir():
+            return None
+
+        format_prefix = "tiff" if self.idt_output_format == "tiff" else "exr"
+        required_prefix = f"step2_{format_prefix}_"
+        exact_name = None
+        if idt_tool:
+            exact_name = self._get_step2_export_dir(export_root, idt_tool).name
+
+        candidates = []
+        for child in export_root.iterdir():
+            if not child.is_dir():
+                continue
+            name = child.name
+            if exact_name:
+                if name == exact_name or name.startswith(f"{exact_name}_"):
+                    candidates.append(child)
+                continue
+            if name.startswith(required_prefix):
+                candidates.append(child)
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0]
+
     def _get_step2_export_suffix(self, idt_tool=None):
         name = (idt_tool or "").strip().lower()
         suffix_map = {
@@ -546,6 +591,7 @@ class WorkerThread(QThread):
 
             processed_dirs = {}
             raw_items = []
+            step2_run_export_dirs = {}
             direct_step3_exrs = {}
             direct_step3_acescg_tiffs = {}
             direct_step2_tiffs = {}
@@ -673,6 +719,7 @@ class WorkerThread(QThread):
                     return
 
             # Stage 2: IDT or metadata copy
+            idt_tool = None
             if self.run_step2 and self.chj2_mode:
                 self._check_abort()
                 if not self.chj2_ocioz_path or not self.chj2_ocioz_path.is_file():
@@ -719,8 +766,11 @@ class WorkerThread(QThread):
                         self.finished.emit(False, f"Step 2 failed: 未対応カメラモデルのためIDTを適用できません: '{model}' ({source_path.name})")
                         return
                     else:
-                        step2_export_dir = self._get_step2_export_dir(export_dir, idt_tool)
-                        step2_export_dir.mkdir(parents=True, exist_ok=True)
+                        export_root = self._normalize_export_root(export_dir)
+                        step2_export_dir = step2_run_export_dirs.get(export_root)
+                        if step2_export_dir is None:
+                            step2_export_dir = self._prepare_step2_export_dir(export_root, idt_tool)
+                            step2_run_export_dirs[export_root] = step2_export_dir
                         acescg_output = step2_export_dir / f"{source_path.stem}_ACEScg{self._idt_output_suffix()}"
                         self.progress_update.emit(
                             f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({self._idt_output_label()})"
@@ -805,7 +855,13 @@ class WorkerThread(QThread):
                     step2_suffix = self._idt_output_suffix()
                     step2_label = "EXR" if step2_suffix == ".exr" else "TIFF"
                     for raw_path, _tiff_path, export_dir in raw_items:
-                        acescg_image = self._get_step2_export_dir(export_dir, idt_tool) / f"{raw_path.stem}_ACEScg{step2_suffix}"
+                        export_root = self._normalize_export_root(export_dir)
+                        step2_export_dir = step2_run_export_dirs.get(export_root)
+                        if step2_export_dir is None:
+                            step2_export_dir = self._find_latest_step2_export_dir(export_root, idt_tool)
+                        if step2_export_dir is None:
+                            step2_export_dir = self._get_step2_export_dir(export_root, idt_tool)
+                        acescg_image = step2_export_dir / f"{raw_path.stem}_ACEScg{step2_suffix}"
                         if not acescg_image.exists():
                             self.finished.emit(False, f"Step 3 failed: ACEScg {step2_label} が見つかりません: {acescg_image}")
                             return
@@ -913,6 +969,7 @@ class WorkerThread(QThread):
                         project_template=template_path,
                         should_abort=self.is_aborted,
                         image_metadata_by_filename=metadata_for_export,
+                        prevent_overwrite=allow_direct_step3,
                     ):
                         if self.is_aborted():
                             raise InterruptedError("Cancelled by user")
@@ -1336,7 +1393,7 @@ class MainWindow(QMainWindow):
 
 
     def populate_nuke_versions(self):
-        """Populate selectable IDT backends (pyocio default, with optional Nuke)."""
+        """Populate selectable IDT backends (prefer Nuke16 when available)."""
         self.nuke_combo.clear()
         has_pyoiio = False
         try:
@@ -1347,12 +1404,18 @@ class MainWindow(QMainWindow):
         nuke_versions = self.config.find_nuke_versions()
 
         preferred_index = -1
+        nuke16_index = -1
 
         if has_pyoiio:
             self.nuke_combo.addItem("OIIO", "pyocio")
             preferred_index = 0
         for version_name, exe_path in nuke_versions.items():
+            idx = self.nuke_combo.count()
             self.nuke_combo.addItem(f"{version_name} (Nuke IDT)", f"nuke::{exe_path}")
+            if nuke16_index < 0:
+                normalized = str(version_name).lower()
+                if "nuke16" in normalized.replace(" ", "") or "nuke 16" in normalized:
+                    nuke16_index = idx
             if preferred_index < 0:
                 preferred_index = self.nuke_combo.count() - 1
 
@@ -1360,6 +1423,9 @@ class MainWindow(QMainWindow):
             self.nuke_combo.addItem("IDT backend not found", None)
             self.log_text.append("⚠ 警告: OpenImageIO(Python) / Nuke backend が見つかりません")
             preferred_index = 0
+
+        if nuke16_index >= 0:
+            preferred_index = nuke16_index
 
         self.nuke_combo.setCurrentIndex(preferred_index)
 
