@@ -736,7 +736,7 @@ def embed_exr_metadata(source_raw, target_exr, exiftool_path):
 def run_exiftool(config, source_file, target_file):
     """Copies EXIF metadata to the output TIFF/EXR if exiftool is available.
 
-    Note: EXR files have limited EXIF support. Only XMP metadata will be copied.
+    For EXR outputs, key camera fields are written as explicit EXR attributes.
     """
     skip_exif = os.environ.get("K_HDRI_SKIP_EXIF", "0").strip().lower()
     if skip_exif in ("1", "true", "yes", "on"):
@@ -751,35 +751,25 @@ def run_exiftool(config, source_file, target_file):
     is_exr = target_path.suffix.lower() == ".exr"
 
     if is_exr:
-        # For EXR, write EXIF data as native EXR attributes (PTGui compatible)
-        # exiftool maps EXIF tags to EXR:* namespace automatically
+        # For EXR, keep broad metadata copy where possible, then force key tags
+        # into EXR attributes so Make/Model/LensModel survive reliably.
         exiftool_cmd = [
             config.exiftool,
             "-overwrite_original",
             "-m",
             "-TagsFromFile",
             source_file,
-            # Copy EXIF/EXIF-IFD0 to EXR attributes
-            "-EXIF:Make",
-            "-EXIF:Model",
-            "-EXIF:LensModel",
-            "-EXIF:FocalLength",
-            "-EXIF:FocalLengthIn35mmFormat",
-            "-EXIF:ExposureTime",
-            "-EXIF:FNumber",
-            "-EXIF:ISO",
-            "-EXIF:DateTimeOriginal",
-            "-EXIF:Orientation",
-            "-EXIF:ImageWidth",
-            "-EXIF:ImageHeight",
-            # Some cameras store in SubIFD
-            "-ExifIFD:FocalLength",
-            "-ExifIFD:FocalLengthIn35mmFormat",
-            "-ExifIFD:ExposureTime",
-            "-ExifIFD:FNumber",
-            "-ExifIFD:ISO",
-            "-ExifIFD:DateTimeOriginal",
-            "-ExifIFD:LensModel",
+            "-all:all",
+            "-EXR:Make<Make",
+            "-EXR:Model<Model",
+            "-EXR:LensModel<LensModel",
+            "-EXR:FocalLength<FocalLength",
+            "-EXR:FocalLengthIn35mmFormat<FocalLengthIn35mmFormat",
+            "-EXR:ExposureTime<ExposureTime",
+            "-EXR:FNumber<FNumber",
+            "-EXR:ISO<ISO",
+            "-EXR:DateTimeOriginal<DateTimeOriginal",
+            "-EXR:Orientation<Orientation",
             target_file,
         ]
     else:

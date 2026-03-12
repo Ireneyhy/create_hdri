@@ -1411,7 +1411,7 @@ class MainWindow(QMainWindow):
             preferred_index = 0
         for version_name, exe_path in nuke_versions.items():
             idx = self.nuke_combo.count()
-            self.nuke_combo.addItem(f"{version_name} (Nuke IDT)", f"nuke::{exe_path}")
+            self.nuke_combo.addItem(f"{version_name}", f"nuke::{exe_path}")
             if nuke16_index < 0:
                 normalized = str(version_name).lower()
                 if "nuke16" in normalized.replace(" ", "") or "nuke 16" in normalized:
