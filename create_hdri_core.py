@@ -68,7 +68,7 @@ class Config:
 
         # Define tool paths
         self.nuke_script = SCRIPT_DIR / "nuke_merge.py"
-        self.nuke_file = SCRIPT_DIR / "Nuke_HDRI_Merge/Nuke_HDRI_Merge_v2.nk"
+        self.nuke_file = SCRIPT_DIR / "nuke_merge/Nuke_HDRI_Merge_v2.nk"
         self.ptgui_exe = None
         self.darktable_style = None
         self.darktable_style_file = None
