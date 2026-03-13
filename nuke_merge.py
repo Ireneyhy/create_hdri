@@ -208,6 +208,37 @@ def resolve_tiff_input_dir(directory):
     return directory
 
 
+def _next_available_metadata_filename(directory, output_tag, extension):
+    """
+    Build a non-overwriting output filename using metadata tokens.
+    Example base: [metadata Name]_[metadata EV]EV_ACEScg.exr
+    """
+    pattern = re.compile(
+        rf"{re.escape(output_tag)}(?:_(\d{{3}}))?{re.escape(extension)}$",
+        re.IGNORECASE,
+    )
+    used_indices = set()
+    try:
+        existing_names = os.listdir(directory)
+    except OSError:
+        existing_names = []
+
+    for name in existing_names:
+        match = pattern.search(name)
+        if not match:
+            continue
+        idx = match.group(1)
+        used_indices.add(0 if idx is None else int(idx))
+
+    next_idx = 0
+    while next_idx in used_indices:
+        next_idx += 1
+
+    if next_idx == 0:
+        return f"[metadata Name]_[metadata EV]{output_tag}{extension}"
+    return f"[metadata Name]_[metadata EV]{output_tag}_{next_idx:03d}{extension}"
+
+
 def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write4"):
     """
     Renders both EXR and PNG outputs using separate Write nodes.
@@ -215,7 +246,7 @@ def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write
     # Render EXR
     exr_node = nuke.toNode(exr_write_node)
     if exr_node:
-        base_filename_exr = "[metadata Name]_[metadata EV]EV_ACEScg.exr"
+        base_filename_exr = _next_available_metadata_filename(directory, "EV_ACEScg", ".exr")
         output_path_exr = os.path.join(directory, base_filename_exr).replace("\\", "/")
         exr_node["file"].setValue(output_path_exr)
         print(f"[INFO] Rendering EXR output to: {output_path_exr}")
@@ -226,7 +257,7 @@ def render_exr_and_png(directory, exr_write_node="Write1", png_write_node="Write
     # Render PNG
     png_node = nuke.toNode(png_write_node)
     if png_node:
-        base_filename_png = "[metadata Name]_[metadata EV]EV_sRGB.png"
+        base_filename_png = _next_available_metadata_filename(directory, "EV_sRGB", ".png")
         output_path_png = os.path.join(directory, base_filename_png).replace("\\", "/")
         png_node["file"].setValue(output_path_png)
         print(f"[INFO] Rendering PNG preview to: {output_path_png}")
@@ -245,6 +276,33 @@ def remove_sample_nodes():
         if node:
             nuke.delete(node)
             print(f"[INFO] Deleted node: {node_name}")
+
+
+def save_script_without_overwrite(output_directory, filename="autosave_hdr_merge.nk"):
+    """
+    Save current Nuke script to output_directory without overwriting existing files.
+    """
+    stem, ext = os.path.splitext(filename)
+    for idx in range(0, 1000):
+        if idx == 0:
+            candidate = os.path.join(output_directory, filename).replace("\\", "/")
+        else:
+            candidate = os.path.join(output_directory, f"{stem}_{idx:03d}{ext}").replace("\\", "/")
+
+        if os.path.exists(candidate):
+            continue
+
+        try:
+            nuke.scriptSaveAs(candidate)
+            print(f"[INFO] Saved modified script as: {candidate}")
+            return candidate
+        except RuntimeError as e:
+            # Handle a race where file appears between exists-check and save.
+            if "file exists" in str(e).lower():
+                continue
+            raise
+
+    raise RuntimeError(f"Could not find available output .nk filename in: {output_directory}")
 
 
 def process_directory(output_directory, nuke_file, input_directory=None):
@@ -277,9 +335,7 @@ def process_directory(output_directory, nuke_file, input_directory=None):
     connect_tiffs_by_brightness(tiff_input_dir)
     render_exr_and_png(output_directory)
 
-    output_nk = os.path.join(output_directory, "autosave_hdr_merge.nk").replace("\\", "/")
-    nuke.scriptSaveAs(output_nk)
-    print(f"[INFO] Saved modified script as: {output_nk}")
+    save_script_without_overwrite(output_directory)
 
 
 if __name__ == "__main__":
