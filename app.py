@@ -275,8 +275,7 @@ class WorkerThread(QThread):
         return None
 
     def _resolve_idt_tool(self):
-        pref = (self.idt_backend_pref or os.environ.get("K_HDRI_IDT_TOOL", "pyocio")).strip().lower()
-        has_pyocio = self._can_use_pyocio()
+        pref = (self.idt_backend_pref or os.environ.get("K_HDRI_IDT_TOOL", "nuke")).strip().lower()
         nuke_exe = None
         if self.idt_nuke_exe and Path(self.idt_nuke_exe).is_file():
             nuke_exe = str(self.idt_nuke_exe)
@@ -290,26 +289,12 @@ class WorkerThread(QThread):
                 return "nuke", nuke_exe
             return "missing_nuke", None
 
-        if pref in ("pyocio", "python"):
-            if has_pyocio:
-                return "pyocio", None
-            return "missing_pyocio", None
-
         if pref in ("auto", ""):
-            if has_pyocio:
-                return "pyocio", None
             if nuke_exe:
                 return "nuke", nuke_exe
-            return "missing_all", None
+            return "missing_nuke", None
 
         return "missing_pref", None
-
-    def _can_use_pyocio(self):
-        try:
-            import OpenImageIO  # noqa: F401
-            return True
-        except Exception:
-            return False
 
     def _resolve_stitch_nuke_exe(self):
         if self.stitch_nuke_exe and self.stitch_nuke_exe.is_file():
@@ -380,58 +365,6 @@ class WorkerThread(QThread):
             return False, detail
 
         return True, ""
-
-    def _run_pyocio(self, ocioz_path, input_tiff, ocio_in, output_path):
-        import OpenImageIO as oiio
-
-        output_path.parent.mkdir(exist_ok=True)
-
-        src = oiio.ImageBuf(str(input_tiff))
-        src_initialized = src.initialized() if callable(src.initialized) else src.initialized
-        if not src_initialized:
-            err = src.geterror()
-            self.progress_update.emit(f"⚠ OIIO read error: {err or input_tiff}")
-            return False
-
-        dst = oiio.ImageBuf()
-        ok = oiio.ImageBufAlgo.colorconvert(
-            dst,
-            src,
-            ocio_in,
-            self.ocio_output_space,
-            True,
-            "",
-            "",
-            str(ocioz_path),
-        )
-        if not ok:
-            err = dst.geterror()
-            self.progress_update.emit(f"⚠ OCIO変換失敗: {err or input_tiff}")
-            return False
-
-        # EXR doesn't store native EXIF blocks, but it can store attributes.
-        # Merge source image metadata into the transformed buffer while keeping
-        # conversion-specific attributes (e.g. colorspace) already on dst.
-        try:
-            dst.merge_metadata(src, False)
-        except Exception:
-            pass
-
-        if self.idt_output_format == "exr":
-            dst.set_write_format(oiio.HALF if self.idt_output_bit_depth == "16" else oiio.FLOAT)
-        else:
-            dst.set_write_format(oiio.UINT16 if self.idt_output_bit_depth == "16" else oiio.FLOAT)
-        try:
-            compression = "zip" if self.idt_output_format == "exr" else "none"
-            dst.specmod().attribute("compression", compression)
-        except Exception:
-            pass
-        if not dst.write(str(output_path)):
-            err = dst.geterror()
-            self.progress_update.emit(f"⚠ OIIO write error: {err or output_path}")
-            return False
-
-        return True
 
     def _find_existing_tiff(self, raw_path):
         parent_dir = raw_path.parent
@@ -531,7 +464,6 @@ class WorkerThread(QThread):
     def _get_step2_export_suffix(self, idt_tool=None):
         name = (idt_tool or "").strip().lower()
         suffix_map = {
-            "pyocio": "pyocio",
             "nuke": "nuke",
         }
         if name in suffix_map:
@@ -730,18 +662,14 @@ class WorkerThread(QThread):
                 if idt_tool == "missing_nuke":
                     self.finished.emit(False, "Nuke backend が選択されていますが、Nuke 実行ファイルが見つかりません。")
                     return
-                if idt_tool == "missing_pyocio":
-                    self.finished.emit(False, "K_HDRI_IDT_TOOL=pyocio but OpenImageIO is not available")
-                    return
-                if idt_tool in ("missing_all", "missing_pref"):
+                if idt_tool == "missing_pref":
                     self.finished.emit(
                         False,
-                        "IDT backend が見つかりません。OpenImageIO(Python) もしくは Nuke を利用可能にしてください。",
+                        "IDT は Nuke backend のみ対応しています。",
                     )
                     return
 
                 tool_label_map = {
-                    "pyocio": "OpenImageIO(Python)",
                     "nuke": "Nuke",
                 }
                 tool_label = tool_label_map.get(idt_tool, idt_tool)
@@ -779,9 +707,7 @@ class WorkerThread(QThread):
                         if acescg_output.exists():
                             acescg_output.unlink()
 
-                        if idt_tool == "pyocio":
-                            ok = self._run_pyocio(self.chj2_ocioz_path, tiff_path, ocio_in, acescg_output)
-                        elif idt_tool == "nuke":
+                        if idt_tool == "nuke":
                             nuke_cmd = [
                                 tool_path,
                                 "-t",
@@ -1393,22 +1319,13 @@ class MainWindow(QMainWindow):
 
 
     def populate_nuke_versions(self):
-        """Populate selectable IDT backends (prefer Nuke16 when available)."""
+        """Populate selectable IDT backends (Nuke only, prefer Nuke16 when available)."""
         self.nuke_combo.clear()
-        has_pyoiio = False
-        try:
-            import OpenImageIO  # noqa: F401
-            has_pyoiio = True
-        except Exception:
-            has_pyoiio = False
         nuke_versions = self.config.find_nuke_versions()
 
         preferred_index = -1
         nuke16_index = -1
 
-        if has_pyoiio:
-            self.nuke_combo.addItem("OIIO", "pyocio")
-            preferred_index = 0
         for version_name, exe_path in nuke_versions.items():
             idx = self.nuke_combo.count()
             self.nuke_combo.addItem(f"{version_name}", f"nuke::{exe_path}")
@@ -1421,7 +1338,7 @@ class MainWindow(QMainWindow):
 
         if self.nuke_combo.count() == 0:
             self.nuke_combo.addItem("IDT backend not found", None)
-            self.log_text.append("⚠ 警告: OpenImageIO(Python) / Nuke backend が見つかりません")
+            self.log_text.append("⚠ 警告: Nuke IDT backend が見つかりません")
             preferred_index = 0
 
         if nuke16_index >= 0:
@@ -1729,30 +1646,16 @@ class MainWindow(QMainWindow):
             else:
                 idt_backend_pref = str(selected).strip().lower()
 
-            has_pyocio = False
-            if idt_backend_pref in ("pyocio", "python", "auto", ""):
-                try:
-                    import OpenImageIO  # noqa: F401
-                    has_pyocio = True
-                except Exception:
-                    has_pyocio = False
-
             if idt_backend_pref == "nuke" and (not idt_nuke_exe or not Path(idt_nuke_exe).is_file()):
                 QMessageBox.critical(
                     self, "IDT Tool Error",
                     "Nuke backend が選択されていますが、Nuke 実行ファイルが見つかりません。"
                 )
                 return
-            if idt_backend_pref in ("pyocio", "python") and not has_pyocio:
-                QMessageBox.critical(
-                    self, "OCIO Error",
-                    "OpenImageIO Python backend が選択されていますが、OpenImageIO が利用できません。"
-                )
-                return
-            if idt_backend_pref in ("auto", "") and not (has_pyocio or (idt_nuke_exe and Path(idt_nuke_exe).is_file())):
+            if idt_backend_pref != "nuke":
                 QMessageBox.critical(
                     self, "IDT Tool Error",
-                    "IDT backend が見つかりません。OpenImageIO(Python) もしくは Nuke を利用可能にしてください。"
+                    "IDT は Nuke backend のみ対応しています。"
                 )
                 return
 
