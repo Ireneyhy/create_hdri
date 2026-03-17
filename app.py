@@ -19,7 +19,7 @@ try:
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea
+        QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea, QCheckBox
     )
     from PySide6.QtCore import Qt, QThread, Signal
     PYSIDE_VERSION = 6
@@ -28,7 +28,7 @@ except ImportError:
         from PySide2.QtWidgets import (
             QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
             QPushButton, QLabel, QLineEdit, QComboBox, QTextEdit,
-            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea
+            QFileDialog, QGroupBox, QProgressBar, QMessageBox, QScrollArea, QCheckBox
         )
         from PySide2.QtCore import Qt, QThread, Signal
         PYSIDE_VERSION = 2
@@ -73,6 +73,7 @@ class WorkerThread(QThread):
         run_step1=True,
         run_step2=False,
         run_step3=False,
+        delete_step1_after_step2=False,
         *,
         chj2_mode=False,
         chj2_ocioz_path=None,
@@ -98,6 +99,7 @@ class WorkerThread(QThread):
         self.run_step1 = run_step1
         self.run_step2 = run_step2
         self.run_step3 = run_step3
+        self.delete_step1_after_step2 = bool(delete_step1_after_step2)
         self.chj2_mode = chj2_mode
         self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
         self.idt_backend_pref = idt_backend_pref
@@ -490,6 +492,40 @@ class WorkerThread(QThread):
                 return parent
         return path
 
+    def _delete_step1_outputs(self, raw_items):
+        deleted_files = []
+        seen = set()
+        for _raw_path, tiff_path, _export_dir in raw_items:
+            tiff_path = Path(tiff_path)
+            if tiff_path.parent.name != "step1_tiff":
+                continue
+            if tiff_path in seen:
+                continue
+            seen.add(tiff_path)
+            if not tiff_path.is_file():
+                continue
+            try:
+                tiff_path.unlink()
+                deleted_files.append(tiff_path)
+                self.progress_update.emit(f"  Step1削除: {tiff_path.name}")
+            except Exception as e:
+                self.progress_update.emit(f"  Step1削除失敗: {tiff_path.name} ({e})")
+
+        cleaned_dirs = set()
+        for deleted_path in deleted_files:
+            parent = deleted_path.parent
+            if parent in cleaned_dirs:
+                continue
+            cleaned_dirs.add(parent)
+            try:
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+                    self.progress_update.emit(f"  空のStep1フォルダを削除: {parent}")
+            except Exception:
+                pass
+
+        return deleted_files
+
     def run(self):
         """Execute the HDRI creation process."""
         try:
@@ -760,6 +796,18 @@ class WorkerThread(QThread):
                     run_exiftool(self.config, raw_path, tiff_path)
                     self.progress_update.emit(f"✓ Completed: {raw_path.name}")
 
+            step1_cleanup_count = 0
+            if self.run_step2 and self.delete_step1_after_step2:
+                if self.run_step3 and self.stitch_engine == "nuke_merge":
+                    self.progress_update.emit(
+                        "Step1削除はスキップ: Nuke Merge は Step1 の *_rec2020 TIFF を使用します。"
+                    )
+                else:
+                    self.progress_update.emit("\nStep 2後処理: Step1 TIFF を削除")
+                    deleted_files = self._delete_step1_outputs(raw_items)
+                    step1_cleanup_count = len(deleted_files)
+                    self.progress_update.emit(f"  削除件数: {step1_cleanup_count}")
+
             stitch_output_label = None
             if self.run_step3 and self.stitch_engine == "ptgui":
                 allow_direct_exr_input = allow_direct_step3 and bool(direct_step3_exrs)
@@ -986,6 +1034,8 @@ class WorkerThread(QThread):
                 output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
+            if step1_cleanup_count:
+                output_lines.append(f"  - Step1 TIFF cleanup ({step1_cleanup_count} files deleted)")
 
             self.progress_update.emit("\n✓ 処理完了")
             result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
@@ -1149,6 +1199,9 @@ class MainWindow(QMainWindow):
         ocio_layout_v = QVBoxLayout()
         self.step2_only_checkbox = self._create_step_toggle("idt")
         ocio_layout_v.addWidget(self.step2_only_checkbox)
+        self.delete_step1_after_step2_checkbox = QCheckBox("完了後にStep1のデータを削除")
+        self.delete_step1_after_step2_checkbox.setChecked(False)
+        ocio_layout_v.addWidget(self.delete_step1_after_step2_checkbox)
 
         nuke_label = QLabel("IDT バックエンド")
         ocio_layout_v.addWidget(nuke_label)
@@ -1468,6 +1521,9 @@ class MainWindow(QMainWindow):
         self.workflow_combo.setEnabled(run_step1)
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
+        if not step2_enabled and self.delete_step1_after_step2_checkbox.isChecked():
+            self.delete_step1_after_step2_checkbox.setChecked(False)
+        self.delete_step1_after_step2_checkbox.setEnabled(step2_enabled)
         self.nuke_combo.setEnabled(step2_enabled)
         self.idt_output_format_combo.setEnabled(step2_enabled)
         self.idt_output_bit_depth_combo.setEnabled(step2_enabled)
@@ -1798,6 +1854,8 @@ class MainWindow(QMainWindow):
             depth_label = self.idt_output_bit_depth_combo.currentText()
             fmt_label = self.idt_output_format_combo.currentText()
             self.log_text.append(f"IDT output: {fmt_label} / {depth_label}\n")
+            if self.delete_step1_after_step2_checkbox.isChecked():
+                self.log_text.append("Step2後に Step1 TIFF を削除: ON\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
@@ -1828,6 +1886,7 @@ class MainWindow(QMainWindow):
             run_step1=run_step1,
             run_step2=run_step2,
             run_step3=run_step3,
+            delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
             chj2_mode=apply_ocio,
             chj2_ocioz_path=ocioz_path,
             idt_backend_pref=idt_backend_pref,
