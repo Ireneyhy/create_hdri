@@ -73,8 +73,13 @@ class WorkerThread(QThread):
         run_step1=True,
         run_step2=False,
         run_step3=False,
+        run_step4=False,
         delete_step1_after_step2=False,
         *,
+        final_normal_exr=None,
+        final_sun_exr=None,
+        final_template_path=None,
+        final_output_dir=None,
         chj2_mode=False,
         chj2_ocioz_path=None,
         idt_backend_pref=None,
@@ -99,7 +104,12 @@ class WorkerThread(QThread):
         self.run_step1 = run_step1
         self.run_step2 = run_step2
         self.run_step3 = run_step3
+        self.run_step4 = run_step4
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
+        self.final_normal_exr = Path(final_normal_exr) if final_normal_exr else None
+        self.final_sun_exr = Path(final_sun_exr) if final_sun_exr else None
+        self.final_template_path = Path(final_template_path) if final_template_path else None
+        self.final_output_dir = Path(final_output_dir) if final_output_dir else None
         self.chj2_mode = chj2_mode
         self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
         self.idt_backend_pref = idt_backend_pref
@@ -368,6 +378,60 @@ class WorkerThread(QThread):
 
         return True, ""
 
+    def _run_final_hdri_composite(self, nuke_exe, normal_exr, sun_exr, template_path, output_dir):
+        cmd = [
+            str(nuke_exe),
+            "-t",
+            str(self.config.final_hdri_nuke_script),
+            str(template_path),
+            str(normal_exr),
+            str(sun_exr),
+            str(output_dir),
+            "hdr_sun_merge",
+        ]
+        env = os.environ.copy()
+        qt_vars = [
+            k for k in list(env.keys())
+            if any(x in k.upper() for x in ["QT_", "PYSIDE", "PYQT", "QML", "QTWEBENGINE", "DISPLAY"])
+        ]
+        for var in qt_vars:
+            env.pop(var, None)
+
+        self.progress_update.emit(f"  Final comp normal: {normal_exr}")
+        self.progress_update.emit(f"  Final comp sun: {sun_exr}")
+        self.progress_update.emit(f"  Final comp template: {template_path}")
+        self.progress_update.emit(f"  Final comp output: {output_dir}")
+        self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        except Exception as e:
+            self.progress_update.emit(f"  Final comp 実行例外: {e}")
+            return False, "Final comp 実行例外"
+
+        for label, text_value in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if not text_value:
+                continue
+            lines = [ln for ln in str(text_value).splitlines() if ln.strip()]
+            if not lines:
+                continue
+            self.progress_update.emit(f"  {label} (last {min(20, len(lines))} lines):")
+            for ln in lines[-20:]:
+                self.progress_update.emit(f"    {ln}")
+
+        if proc.returncode != 0:
+            detail = f"Final comp プロセスが異常終了しました (exit={proc.returncode})"
+            self.progress_update.emit(f"  {detail}")
+            return False, detail
+
+        return True, ""
+
     def _find_existing_tiff(self, raw_path):
         parent_dir = raw_path.parent
         base_name = "K_CreateHDRI_exported"
@@ -532,6 +596,41 @@ class WorkerThread(QThread):
             # Ensure Qt signals work properly in thread
             import time
             time.sleep(0.1)
+
+            if self.run_step4:
+                nuke_exe = self._resolve_stitch_nuke_exe()
+                if not nuke_exe:
+                    self.safe_emit(self.finished, False, "Step 4 failed: Nuke 実行ファイルが見つかりません。")
+                    return
+                if not self.config.final_hdri_nuke_script.is_file():
+                    self.safe_emit(self.finished, False, f"Step 4 failed: script not found: {self.config.final_hdri_nuke_script}")
+                    return
+                if not self.final_template_path or not self.final_template_path.is_file():
+                    self.safe_emit(self.finished, False, f"Step 4 failed: template not found: {self.final_template_path}")
+                    return
+                if not self.final_normal_exr or not self.final_normal_exr.is_file():
+                    self.safe_emit(self.finished, False, f"Step 4 failed: normal EXR not found: {self.final_normal_exr}")
+                    return
+                if not self.final_sun_exr or not self.final_sun_exr.is_file():
+                    self.safe_emit(self.finished, False, f"Step 4 failed: sun EXR not found: {self.final_sun_exr}")
+                    return
+                output_dir = self.final_output_dir
+                if not output_dir:
+                    output_dir = self.final_normal_exr.parent / "step4_nuke_finalize"
+                output_dir.mkdir(parents=True, exist_ok=True)
+                self.safe_emit(self.progress_update, "\nStep 4: Final HDRI Composite 開始")
+                ok, detail = self._run_final_hdri_composite(
+                    nuke_exe,
+                    self.final_normal_exr,
+                    self.final_sun_exr,
+                    self.final_template_path,
+                    output_dir,
+                )
+                if not ok:
+                    self.safe_emit(self.finished, False, f"Step 4 failed: {detail}")
+                    return
+                self.safe_emit(self.finished, True, f"Step 4 完了\n出力: {output_dir}")
+                return
 
             # Scan input files from the shared input folder
             self.safe_emit(self.progress_update, f"入力フォルダ: {self.dng_dir}")
@@ -1257,6 +1356,55 @@ class MainWindow(QMainWindow):
         self.ptgui_group.setLayout(ptgui_layout)
         layout.addWidget(self.ptgui_group)
 
+        # Step 4: Final sun composite
+        self.step4_group = QGroupBox("Step 4: Final Sun Composite")
+        step4_layout = QVBoxLayout()
+        self.step4_only_checkbox = self._create_step_toggle("final_comp")
+        step4_layout.addWidget(self.step4_only_checkbox)
+
+        self.final_template_input = QLineEdit()
+        self.final_template_input.setPlaceholderText("Nukeテンプレート (.nk)")
+        self.final_template_input.setText("/mnt/project05/L25001_CHJ2/User/n_fujinami/HDRI/Template/hdri_merge_sample_v001.nk")
+        self.final_template_browse_btn = QPushButton("テンプレート参照…")
+        self.final_template_browse_btn.clicked.connect(self.browse_final_template)
+        final_template_layout = QHBoxLayout()
+        final_template_layout.addWidget(self.final_template_input)
+        final_template_layout.addWidget(self.final_template_browse_btn)
+        step4_layout.addLayout(final_template_layout)
+
+        self.final_normal_exr_input = QLineEdit()
+        self.final_normal_exr_input.setPlaceholderText("通常 panorama EXR")
+        self.final_normal_exr_browse_btn = QPushButton("通常EXR参照…")
+        self.final_normal_exr_browse_btn.clicked.connect(self.browse_final_normal_exr)
+        final_normal_layout = QHBoxLayout()
+        final_normal_layout.addWidget(self.final_normal_exr_input)
+        final_normal_layout.addWidget(self.final_normal_exr_browse_btn)
+        step4_layout.addLayout(final_normal_layout)
+
+        self.final_sun_exr_input = QLineEdit()
+        self.final_sun_exr_input.setPlaceholderText("sun panorama EXR")
+        self.final_sun_exr_browse_btn = QPushButton("Sun EXR参照…")
+        self.final_sun_exr_browse_btn.clicked.connect(self.browse_final_sun_exr)
+        final_sun_layout = QHBoxLayout()
+        final_sun_layout.addWidget(self.final_sun_exr_input)
+        final_sun_layout.addWidget(self.final_sun_exr_browse_btn)
+        step4_layout.addLayout(final_sun_layout)
+
+        self.final_output_dir_input = QLineEdit()
+        self.final_output_dir_input.setPlaceholderText("出力フォルダ（任意、未指定なら step4_nuke_finalize）")
+        self.final_output_dir_browse_btn = QPushButton("出力先参照…")
+        self.final_output_dir_browse_btn.clicked.connect(self.browse_final_output_dir)
+        final_output_layout = QHBoxLayout()
+        final_output_layout.addWidget(self.final_output_dir_input)
+        final_output_layout.addWidget(self.final_output_dir_browse_btn)
+        step4_layout.addLayout(final_output_layout)
+
+        self.final_note_label = QLabel("※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。")
+        self.final_note_label.setWordWrap(True)
+        step4_layout.addWidget(self.final_note_label)
+        self.step4_group.setLayout(step4_layout)
+        layout.addWidget(self.step4_group)
+
         # Store OCIO path
         self.ocioz_path = self.show_ocioz_path
 
@@ -1294,6 +1442,7 @@ class MainWindow(QMainWindow):
         self.step1_only_checkbox.setChecked(True)
         self.step2_only_checkbox.setChecked(False)
         self.step3_only_checkbox.setChecked(False)
+        self.step4_only_checkbox.setChecked(False)
         self.on_stitch_engine_changed()
         self.update_step_sections_enabled()
         self.on_input_path_changed(self.dir_input.text())
@@ -1330,6 +1479,46 @@ class MainWindow(QMainWindow):
         )
         if file_path:
             self.ptgui_template_override_input.setText(file_path)
+
+    def browse_final_template(self):
+        start_dir = str(Path(self.final_template_input.text()).parent) if self.final_template_input.text().strip() else str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Nukeテンプレートを選択",
+            start_dir,
+            "Nuke Script (*.nk);;All Files (*)",
+        )
+        if file_path:
+            self.final_template_input.setText(file_path)
+
+    def browse_final_normal_exr(self):
+        start_dir = str(Path(self.final_normal_exr_input.text()).parent) if self.final_normal_exr_input.text().strip() else str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "通常 panorama EXR を選択",
+            start_dir,
+            "OpenEXR (*.exr);;All Files (*)",
+        )
+        if file_path:
+            self.final_normal_exr_input.setText(file_path)
+
+    def browse_final_sun_exr(self):
+        start_dir = str(Path(self.final_sun_exr_input.text()).parent) if self.final_sun_exr_input.text().strip() else str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "sun panorama EXR を選択",
+            start_dir,
+            "OpenEXR (*.exr);;All Files (*)",
+        )
+        if file_path:
+            self.final_sun_exr_input.setText(file_path)
+
+    def browse_final_output_dir(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, "Select Output Folder", str(Path.home())
+        )
+        if directory:
+            self.final_output_dir_input.setText(directory)
 
     def on_show_preset_changed(self, _index=None):
         preset = self.show_preset_combo.currentData()
@@ -1510,13 +1699,14 @@ class MainWindow(QMainWindow):
             self.step1_only_checkbox.isChecked(),
             self.step2_only_checkbox.isChecked(),
             self.step3_only_checkbox.isChecked(),
+            self.step4_only_checkbox.isChecked(),
         )
 
     def on_step_toggled(self, _step_name, _checked):
         self.update_step_sections_enabled()
 
     def update_step_sections_enabled(self):
-        run_step1, run_step2, run_step3 = self.get_step_flags()
+        run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         darktable_selected = self.workflow_combo.currentData() == "darktable"
         self.workflow_combo.setEnabled(run_step1)
         self.step2_only_checkbox.setEnabled(not darktable_selected)
@@ -1533,6 +1723,15 @@ class MainWindow(QMainWindow):
         ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
         self.ptgui_template_override_input.setEnabled(run_step3 and ptgui_selected)
         self.ptgui_template_override_browse_btn.setEnabled(run_step3 and ptgui_selected)
+        self.final_template_input.setEnabled(run_step4)
+        self.final_template_browse_btn.setEnabled(run_step4)
+        self.final_normal_exr_input.setEnabled(run_step4)
+        self.final_normal_exr_browse_btn.setEnabled(run_step4)
+        self.final_sun_exr_input.setEnabled(run_step4)
+        self.final_sun_exr_browse_btn.setEnabled(run_step4)
+        self.final_output_dir_input.setEnabled(run_step4)
+        self.final_output_dir_browse_btn.setEnabled(run_step4)
+        self.final_note_label.setEnabled(run_step4)
 
     def _has_detectable_metadata(self, file_path):
         exiftool_path = self.config.exiftool
@@ -1642,7 +1841,7 @@ class MainWindow(QMainWindow):
             logging.getLogger().removeHandler(self.log_handler)
 
         workflow = self.workflow_combo.currentData()
-        run_step1, run_step2, run_step3 = self.get_step_flags()
+        run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         stitch_nuke_exe = None
         nuke_merge_ocio_path = None
@@ -1651,7 +1850,7 @@ class MainWindow(QMainWindow):
         ocioz_path = self.ocioz_path if apply_ocio else None
         dng_dir = self.dir_input.text().strip()
         process_input_dir = dng_dir
-        if not process_input_dir or not Path(process_input_dir).is_dir():
+        if (run_step1 or run_step2 or run_step3) and (not process_input_dir or not Path(process_input_dir).is_dir()):
             # Re-enable log handler before returning
             if self.log_handler:
                 logging.getLogger().addHandler(self.log_handler)
@@ -1663,7 +1862,7 @@ class MainWindow(QMainWindow):
         merge_input_mode = self._detect_merge_input_mode(process_input_dir)
         sun_merge_mode = merge_input_mode == "sun"
 
-        if not (run_step1 or run_step2 or run_step3):
+        if not (run_step1 or run_step2 or run_step3 or run_step4):
             QMessageBox.warning(
                 self, "実行ステップ未選択",
                 "少なくとも1つのステップを ON にしてください。"
@@ -1675,7 +1874,7 @@ class MainWindow(QMainWindow):
             run_step2 = False
             apply_ocio = False
             self.step2_only_checkbox.setChecked(False)
-            if not (run_step1 or run_step2 or run_step3):
+            if not (run_step1 or run_step2 or run_step3 or run_step4):
                 QMessageBox.warning(
                     self,
                     "実行ステップ未選択",
@@ -1790,6 +1989,27 @@ class MainWindow(QMainWindow):
                     )
                     return
 
+        final_template_path = self.final_template_input.text().strip() or None
+        final_normal_exr = self.final_normal_exr_input.text().strip() or None
+        final_sun_exr = self.final_sun_exr_input.text().strip() or None
+        final_output_dir = self.final_output_dir_input.text().strip() or None
+        if run_step4:
+            if run_step1 or run_step2 or run_step3:
+                QMessageBox.warning(self, "Step 4 実行条件", "Step 4 は単独実行のみ対応です。Step1-3 を OFF にしてください。")
+                return
+            if not self.config.final_hdri_nuke_script.is_file():
+                QMessageBox.warning(self, "Final comp script未検出", f"script が見つかりません:\n{self.config.final_hdri_nuke_script}")
+                return
+            if not final_template_path or not Path(final_template_path).is_file():
+                QMessageBox.warning(self, "テンプレート未検出", f"Nukeテンプレートが見つかりません:\n{final_template_path}")
+                return
+            if not final_normal_exr or not Path(final_normal_exr).is_file():
+                QMessageBox.warning(self, "通常EXR未検出", f"通常 panorama EXR が見つかりません:\n{final_normal_exr}")
+                return
+            if not final_sun_exr or not Path(final_sun_exr).is_file():
+                QMessageBox.warning(self, "Sun EXR未検出", f"sun panorama EXR が見つかりません:\n{final_sun_exr}")
+                return
+
         # Validate required external tools (fatal)
         def _tool_missing_message(tool_value, tool_name):
             if isinstance(tool_value, Path):
@@ -1845,6 +2065,8 @@ class MainWindow(QMainWindow):
                 step_labels.append("Step3 マージ(Nuke / THETA Z1)")
             else:
                 step_labels.append("Step3 スティッチ(PTGui)")
+        if run_step4:
+            step_labels.append("Step4 Final Sun Composite")
         self.log_text.append("処理を開始します")
         self.log_text.append(f"入力フォルダ: {process_input_dir}")
         self.log_text.append(f"Sun merge mode: {'ON' if sun_merge_mode else 'OFF'}")
@@ -1862,6 +2084,12 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
         if run_step3 and stitch_engine == "nuke_merge" and nuke_merge_ocio_path:
             self.log_text.append(f"Nuke Merge OCIO: {nuke_merge_ocio_path}\n")
+        if run_step4:
+            self.log_text.append(f"Final template: {final_template_path}\n")
+            self.log_text.append(f"Final normal EXR: {final_normal_exr}\n")
+            self.log_text.append(f"Final sun EXR: {final_sun_exr}\n")
+            if final_output_dir:
+                self.log_text.append(f"Final output dir: {final_output_dir}\n")
 
         if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
@@ -1886,7 +2114,12 @@ class MainWindow(QMainWindow):
             run_step1=run_step1,
             run_step2=run_step2,
             run_step3=run_step3,
+            run_step4=run_step4,
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
+            final_normal_exr=final_normal_exr,
+            final_sun_exr=final_sun_exr,
+            final_template_path=final_template_path,
+            final_output_dir=final_output_dir,
             chj2_mode=apply_ocio,
             chj2_ocioz_path=ocioz_path,
             idt_backend_pref=idt_backend_pref,
