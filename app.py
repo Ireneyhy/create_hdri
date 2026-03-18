@@ -616,7 +616,11 @@ class WorkerThread(QThread):
                     return
                 output_dir = self.final_output_dir
                 if not output_dir:
-                    output_dir = self.final_normal_exr.parent / "step4_nuke_finalize"
+                    normal_parent = self.final_normal_exr.parent
+                    if normal_parent.name == "step3_ptgui":
+                        output_dir = normal_parent.parent / "step4_nuke_finalize"
+                    else:
+                        output_dir = normal_parent / "step4_nuke_finalize"
                 output_dir.mkdir(parents=True, exist_ok=True)
                 self.safe_emit(self.progress_update, "\nStep 4: Final HDRI Composite 開始")
                 ok, detail = self._run_final_hdri_composite(
