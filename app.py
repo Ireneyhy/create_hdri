@@ -378,7 +378,33 @@ class WorkerThread(QThread):
 
         return True, ""
 
+    def _derive_final_output_stem(self, normal_exr, sun_exr):
+        def _candidates(path_obj):
+            p = Path(path_obj)
+            items = [p.stem]
+            for parent in p.parents:
+                if parent.name:
+                    items.append(parent.name)
+            return items
+
+        for candidate in _candidates(normal_exr):
+            text = str(candidate).strip()
+            if not text or text.lower() == "step3_ptgui":
+                continue
+            if len(text) >= 8 and text[:8].isdigit() and "_" in text:
+                return text
+
+        for candidate in _candidates(sun_exr):
+            text = str(candidate).strip()
+            if not text or text.lower() == "step3_ptgui":
+                continue
+            if len(text) >= 8 and text[:8].isdigit() and "_" in text:
+                return text
+
+        return "hdr_sun_merge"
+
     def _run_final_hdri_composite(self, nuke_exe, normal_exr, sun_exr, template_path, output_dir):
+        output_stem = self._derive_final_output_stem(normal_exr, sun_exr)
         cmd = [
             str(nuke_exe),
             "-t",
@@ -387,7 +413,7 @@ class WorkerThread(QThread):
             str(normal_exr),
             str(sun_exr),
             str(output_dir),
-            "hdr_sun_merge",
+            output_stem,
         ]
         env = os.environ.copy()
         qt_vars = [
@@ -401,6 +427,7 @@ class WorkerThread(QThread):
         self.progress_update.emit(f"  Final comp sun: {sun_exr}")
         self.progress_update.emit(f"  Final comp template: {template_path}")
         self.progress_update.emit(f"  Final comp output: {output_dir}")
+        self.progress_update.emit(f"  Final comp stem: {output_stem}")
         self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
         try:
             proc = subprocess.run(
