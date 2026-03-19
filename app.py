@@ -68,6 +68,7 @@ class WorkerThread(QThread):
         stitch_engine=None,
         ptgui_template_path=None,
         ptgui_sun_template_path=None,
+        ptgui_theta_template_path=None,
         ptgui_template_override_path=None,
         stitch_nuke_exe=None,
         run_step1=True,
@@ -97,6 +98,7 @@ class WorkerThread(QThread):
         self.stitch_engine = stitch_engine or "ptgui"
         self.ptgui_template_path = Path(ptgui_template_path) if ptgui_template_path else None
         self.ptgui_sun_template_path = Path(ptgui_sun_template_path) if ptgui_sun_template_path else None
+        self.ptgui_theta_template_path = Path(ptgui_theta_template_path) if ptgui_theta_template_path else None
         self.ptgui_template_override_path = (
             Path(ptgui_template_override_path) if ptgui_template_override_path else None
         )
@@ -214,8 +216,16 @@ class WorkerThread(QThread):
             return ""
         return str(model).strip().upper()
 
+    @staticmethod
+    def _is_theta_z1_camera_model(model):
+        return WorkerThread._normalize_camera_model(model) in {"RICOH THETA Z1", "THETA Z1"}
+
     def _resolve_ptgui_template_for_model(self, camera_model, *, sun_merge_mode=False):
         model_norm = self._normalize_camera_model(camera_model)
+        if self._is_theta_z1_camera_model(model_norm):
+            if self.ptgui_theta_template_path and self.ptgui_theta_template_path.is_file():
+                return self.ptgui_theta_template_path
+            return None
         if model_norm != "X-E5":
             return None
         if sun_merge_mode and self.ptgui_sun_template_path and self.ptgui_sun_template_path.is_file():
@@ -805,13 +815,15 @@ class WorkerThread(QThread):
                         for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
                     else:
-                        if not direct_step3_exrs and not direct_step3_acescg_tiffs:
-                            self.finished.emit(False, "Step 3 用の ACEScg EXR/TIFF が見つかりません。")
+                        if not direct_step3_exrs and not direct_step3_acescg_tiffs and not direct_step3_rec2020_tiffs:
+                            self.finished.emit(False, "Step 3 用の入力(ACEScg EXR/TIFF または THETA *_rec2020 TIFF)が見つかりません。")
                             return
                         for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(EXR): {export_dir} ({len(files)} files)")
                         for export_dir, files in sorted(direct_step3_acescg_tiffs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(ACEScg TIFF): {export_dir} ({len(files)} files)")
+                        for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
@@ -940,16 +952,6 @@ class WorkerThread(QThread):
 
             stitch_output_label = None
             if self.run_step3 and self.stitch_engine == "ptgui":
-                allow_direct_exr_input = allow_direct_step3 and bool(direct_step3_exrs)
-                allow_direct_tiff_input = allow_direct_step3 and bool(direct_step3_acescg_tiffs)
-                if not self.chj2_mode:
-                    if (not allow_direct_exr_input) and (not allow_direct_tiff_input):
-                        self.finished.emit(
-                            False,
-                            "PTGuiスティッチには ACEScg EXR/TIFF が必要です。Step2(IDT) 実行済み出力か、"
-                            "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff を指定してください。"
-                        )
-                        return
                 self._check_abort()
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
                 ptgui_inputs = {}
@@ -979,6 +981,29 @@ class WorkerThread(QThread):
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
+                theta_step1_inputs = 0
+                if not self.chj2_mode:
+                    for raw_path, tiff_path, export_dir in raw_items:
+                        cam_model = self._detect_camera_model(raw_path)
+                        if not self._is_theta_z1_camera_model(cam_model):
+                            continue
+                        tiff_path = Path(tiff_path)
+                        if not tiff_path.is_file():
+                            continue
+                        ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
+                        ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).append(tiff_path)
+                        source_meta = self._get_source_exposure_metadata(raw_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[tiff_path.name] = source_meta
+                        if cam_model:
+                            ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
+                        theta_step1_inputs += 1
+                    if theta_step1_inputs:
+                        self.progress_update.emit(
+                            f"  THETA Z1 Step1 TIFF を PTGui 入力に使用: {theta_step1_inputs} files"
+                        )
+
                 for export_dir, files in direct_step3_exrs.items():
                     ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
                     ptgui_export_dir.mkdir(parents=True, exist_ok=True)
@@ -1004,9 +1029,30 @@ class WorkerThread(QThread):
                         cam_model = self._detect_camera_model(tiff_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
+                for export_dir, files in direct_step3_rec2020_tiffs.items():
+                    ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
+                    ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    theta_inputs = []
+                    for tiff_path in files:
+                        cam_model = self._detect_camera_model(tiff_path)
+                        if not self._is_theta_z1_camera_model(cam_model):
+                            self.progress_update.emit(f"  skip(non-theta rec2020): {Path(tiff_path).name}")
+                            continue
+                        theta_inputs.append(tiff_path)
+                        source_meta = self._get_source_exposure_metadata(tiff_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
+                        if cam_model:
+                            ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
+                    if theta_inputs:
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).extend(theta_inputs)
 
                 if not ptgui_inputs:
-                    self.finished.emit(False, "Step 3 failed: PTGui に渡す ACEScg 入力がありません。")
+                    self.finished.emit(
+                        False,
+                        "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
+                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、または THETA Z1 の Step1 TIFF を用意してください。"
+                    )
                     return
 
                 for export_dir, inputs in ptgui_inputs.items():
@@ -1028,6 +1074,7 @@ class WorkerThread(QThread):
                         self.progress_update.emit(f"    - {p}")
                     camera_models = ptgui_camera_models.get(export_dir, set())
                     model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
+                    theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
                     template_path = None
                     if self.ptgui_template_override_path:
                         if not self.ptgui_template_override_path.is_file():
@@ -1038,6 +1085,16 @@ class WorkerThread(QThread):
                             return
                         template_path = self.ptgui_template_override_path
                         self.progress_update.emit(f"  PTGuiテンプレート override 使用: {template_path}")
+                    elif theta_detected:
+                        expected_template_obj = self.ptgui_theta_template_path
+                        expected_template = str(expected_template_obj) if expected_template_obj else "(not set)"
+                        template_path = self._resolve_ptgui_template_for_model(
+                            "RICOH THETA Z1",
+                            sun_merge_mode=False,
+                        )
+                        self.progress_update.emit(
+                            f"  PTGuiテンプレート候補(THETA): {expected_template}"
+                        )
                     elif self.sun_merge_mode:
                         expected_template_obj = self.ptgui_sun_template_path
                         expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
@@ -1049,19 +1106,24 @@ class WorkerThread(QThread):
                     else:
                         expected_template_obj = self.ptgui_template_path
                         expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
-                        template_path = self._resolve_ptgui_template_for_model(
-                            "X-E5",
-                            sun_merge_mode=False,
-                        )
-                        self.progress_update.emit(f"  PTGuiテンプレート候補: {expected_template}")
+                        if (not model_norms) or model_norms == {"X-E5"}:
+                            template_path = self._resolve_ptgui_template_for_model(
+                                "X-E5",
+                                sun_merge_mode=False,
+                            )
+                            self.progress_update.emit(f"  PTGuiテンプレート候補: {expected_template}")
+                        else:
+                            self.progress_update.emit(
+                                "  PTGuiテンプレート候補: なし（X-E5以外のカメラ）"
+                            )
                     if template_path:
                         self.progress_update.emit(f"  PTGuiテンプレート使用: {template_path}")
                     else:
                         self.progress_update.emit("  PTGuiテンプレート使用: なし（createproject）")
-                    if not template_path and not self._template_warning_shown:
+                    if not template_path and (not self._template_warning_shown):
                         self.warning_popup.emit(
-                            "PTGuiテンプレートが見つからないか、X-E5以外のカメラが検出されました。"
-                            " 結果が正しくない可能性があります。createproject で続行します。"
+                            "PTGuiテンプレートが見つかりません。結果が正しくない可能性があります。"
+                            " createproject で続行します。"
                         )
                         self._template_warning_shown = True
 
@@ -1199,6 +1261,7 @@ class MainWindow(QMainWindow):
         self.common_ocio_config_path = self._build_common_ocio_config_path()
         self.ptgui_xe5_template_path = self._build_ptgui_template_path()
         self.ptgui_xe5_sun_template_path = self._build_ptgui_sun_template_path()
+        self.ptgui_theta_template_path = self._build_ptgui_theta_template_path()
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
         self._auto_set_path_steps = False
@@ -1251,6 +1314,10 @@ class MainWindow(QMainWindow):
         if not k_show:
             return ""
         return os.path.join(k_show, "ColorManagement/PTGuiTemplate/X-E5_ACEScg_Panorama_Sun2.pts")
+
+    @staticmethod
+    def _build_ptgui_theta_template_path():
+        return str(Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template.pts")
 
     @staticmethod
     def _build_common_ocio_config_path():
@@ -1963,13 +2030,6 @@ class MainWindow(QMainWindow):
             color_suffix = "raw"
 
         if run_step3 and stitch_engine == "ptgui":
-            if run_step1 and workflow == "darktable" and not apply_ocio:
-                QMessageBox.warning(
-                    self,
-                    "Step 3 実行不可",
-                    "PTGui スティッチは LibRaw/IDT ワークフローで実行してください。",
-                )
-                return
             ok, message = self.config.validate_ptgui()
             if not ok:
                 QMessageBox.warning(self, "PTGui 未検出", message)
@@ -2052,7 +2112,7 @@ class MainWindow(QMainWindow):
             return None
 
         uses_libraw = run_step1 and (apply_ocio or workflow != "darktable")
-        requires_exiftool = uses_libraw or run_step2
+        requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui")
         missing_tools = []
 
         if uses_libraw:
@@ -2140,6 +2200,7 @@ class MainWindow(QMainWindow):
             stitch_engine=stitch_engine,
             ptgui_template_path=self.ptgui_xe5_template_path,
             ptgui_sun_template_path=self.ptgui_xe5_sun_template_path,
+            ptgui_theta_template_path=self.ptgui_theta_template_path,
             ptgui_template_override_path=ptgui_template_override_path,
             stitch_nuke_exe=stitch_nuke_exe,
             run_step1=run_step1,
