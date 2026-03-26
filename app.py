@@ -1005,7 +1005,10 @@ class WorkerThread(QThread):
                     if cached:
                         return cached
 
-                    if allow_direct_step3:
+                    # Avoid overwriting prior PTGui results when:
+                    # - Step3 is run directly, or
+                    # - Step2+Step3 are run against an existing export root.
+                    if allow_direct_step3 or self.run_step2:
                         ptgui_export_dir = self._prepare_step3_export_dir(export_root, "ptgui")
                     else:
                         ptgui_export_dir = self._get_step3_export_dir(export_root, "ptgui")
