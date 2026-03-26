@@ -62,20 +62,21 @@ class Config:
 
     def __init__(self):
 
+        k_tools_root = _get_k_tools_root()
+
         self.platform = sys.platform
         self.libraw_version = "0.22.0"
         self.exiftool_version = "13.32"
 
         # Define tool paths
         self.nuke_script = SCRIPT_DIR / "nuke_merge.py"
-        self.nuke_file = SCRIPT_DIR / "nuke_merge/Nuke_HDRI_Merge_v2.nk"
+        self.nuke_file = k_tools_root / "pipeline/K_CreateHDRI/nuke_merge/Nuke_HDRI_Merge_v2.nk"
         self.final_hdri_nuke_script = SCRIPT_DIR / "nuke_hdri_finalize.py"
         self.ptgui_exe = None
         self.darktable_style = None
         self.darktable_style_file = None
         self.darktable_cli = None
         self.darktable_icc = None
-        k_tools_root = _get_k_tools_root()
 
         if self.platform == "win32":
             self._init_darktable_style()

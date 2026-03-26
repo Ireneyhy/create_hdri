@@ -580,6 +580,29 @@ class WorkerThread(QThread):
             return Path(root_dir) / "step3_nuke_merge"
         return Path(root_dir) / "step3_ptgui"
 
+    def _prepare_step3_export_dir(self, export_dir, stitch_engine=None):
+        """Create a new Step3 directory for direct Step3 runs when prior outputs exist."""
+        base_dir = self._get_step3_export_dir(export_dir, stitch_engine)
+        if not base_dir.exists():
+            base_dir.mkdir(parents=True, exist_ok=False)
+            return base_dir
+
+        try:
+            has_existing_outputs = any(base_dir.iterdir())
+        except Exception:
+            has_existing_outputs = True
+
+        if not has_existing_outputs:
+            return base_dir
+
+        idx = 1
+        while True:
+            candidate = base_dir.parent / f"{base_dir.name}_{idx:03d}"
+            if not candidate.exists():
+                candidate.mkdir(parents=True, exist_ok=False)
+                return candidate
+            idx += 1
+
     def _normalize_export_root(self, path_value):
         path = Path(path_value)
         if (
@@ -704,6 +727,7 @@ class WorkerThread(QThread):
             direct_step3_acescg_tiffs = {}
             direct_step2_tiffs = {}
             direct_step3_rec2020_tiffs = {}
+            direct_step3_step1_tiffs = {}
             if allow_direct_step3:
                 acescg_exrs = sorted(
                     [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
@@ -726,6 +750,12 @@ class WorkerThread(QThread):
                 )
                 for tiff_path in rec2020_tiffs:
                     direct_step3_rec2020_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
+                step1_tiffs = sorted(
+                    [f for f in tiff_files if f.parent.name == "step1_tiff"],
+                    key=lambda p: str(p),
+                )
+                for tiff_path in step1_tiffs:
+                    direct_step3_step1_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
             if allow_direct_step2_idt:
                 direct_tiffs = sorted(tiff_files, key=lambda p: str(p))
                 for tiff_path in direct_tiffs:
@@ -815,8 +845,16 @@ class WorkerThread(QThread):
                         for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
                     else:
-                        if not direct_step3_exrs and not direct_step3_acescg_tiffs and not direct_step3_rec2020_tiffs:
-                            self.finished.emit(False, "Step 3 用の入力(ACEScg EXR/TIFF または THETA *_rec2020 TIFF)が見つかりません。")
+                        if (
+                            not direct_step3_exrs
+                            and not direct_step3_acescg_tiffs
+                            and not direct_step3_rec2020_tiffs
+                            and not direct_step3_step1_tiffs
+                        ):
+                            self.finished.emit(
+                                False,
+                                "Step 3 用の入力(ACEScg EXR/TIFF、THETA *_rec2020 TIFF、または step1_tiff の TIFF)が見つかりません。"
+                            )
                             return
                         for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(EXR): {export_dir} ({len(files)} files)")
@@ -824,6 +862,8 @@ class WorkerThread(QThread):
                             self.progress_update.emit(f"Step3 直接入力(ACEScg TIFF): {export_dir} ({len(files)} files)")
                         for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
+                        for export_dir, files in sorted(direct_step3_step1_tiffs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(Step1 TIFF): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
@@ -957,6 +997,22 @@ class WorkerThread(QThread):
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
                 ptgui_image_metadata = {}
+                step3_run_export_dirs = {}
+
+                def _resolve_ptgui_export_dir(source_export_dir):
+                    export_root = Path(self._normalize_export_root(source_export_dir))
+                    cached = step3_run_export_dirs.get(export_root)
+                    if cached:
+                        return cached
+
+                    if allow_direct_step3:
+                        ptgui_export_dir = self._prepare_step3_export_dir(export_root, "ptgui")
+                    else:
+                        ptgui_export_dir = self._get_step3_export_dir(export_root, "ptgui")
+                        ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    step3_run_export_dirs[export_root] = ptgui_export_dir
+                    return ptgui_export_dir
+
                 if self.chj2_mode:
                     step2_suffix = self._idt_output_suffix()
                     step2_label = "EXR" if step2_suffix == ".exr" else "TIFF"
@@ -971,8 +1027,7 @@ class WorkerThread(QThread):
                         if not acescg_image.exists():
                             self.finished.emit(False, f"Step 3 failed: ACEScg {step2_label} が見つかりません: {acescg_image}")
                             return
-                        ptgui_export_dir = self._get_step3_export_dir(acescg_image.parent, "ptgui")
-                        ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                        ptgui_export_dir = _resolve_ptgui_export_dir(acescg_image.parent)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(acescg_image)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
@@ -981,32 +1036,28 @@ class WorkerThread(QThread):
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
-                theta_step1_inputs = 0
+                step1_ptgui_inputs = 0
                 if not self.chj2_mode:
                     for raw_path, tiff_path, export_dir in raw_items:
-                        cam_model = self._detect_camera_model(raw_path)
-                        if not self._is_theta_z1_camera_model(cam_model):
-                            continue
                         tiff_path = Path(tiff_path)
                         if not tiff_path.is_file():
                             continue
-                        ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
-                        ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                        ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(tiff_path)
+                        cam_model = self._detect_camera_model(raw_path)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[tiff_path.name] = source_meta
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
-                        theta_step1_inputs += 1
-                    if theta_step1_inputs:
+                        step1_ptgui_inputs += 1
+                    if step1_ptgui_inputs:
                         self.progress_update.emit(
-                            f"  THETA Z1 Step1 TIFF を PTGui 入力に使用: {theta_step1_inputs} files"
+                            f"  Step1 TIFF を PTGui 入力に使用: {step1_ptgui_inputs} files"
                         )
 
                 for export_dir, files in direct_step3_exrs.items():
-                    ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
-                    ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                     ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
                     for exr_path in files:
                         source_path = self._find_exposure_source_for_exr(exr_path)
@@ -1019,8 +1070,7 @@ class WorkerThread(QThread):
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_acescg_tiffs.items():
-                    ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
-                    ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                     ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
                     for tiff_path in files:
                         source_meta = self._get_source_exposure_metadata(tiff_path)
@@ -1030,8 +1080,7 @@ class WorkerThread(QThread):
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_rec2020_tiffs.items():
-                    ptgui_export_dir = self._get_step3_export_dir(export_dir, "ptgui")
-                    ptgui_export_dir.mkdir(parents=True, exist_ok=True)
+                    ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                     theta_inputs = []
                     for tiff_path in files:
                         cam_model = self._detect_camera_model(tiff_path)
@@ -1046,18 +1095,28 @@ class WorkerThread(QThread):
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                     if theta_inputs:
                         ptgui_inputs.setdefault(ptgui_export_dir, []).extend(theta_inputs)
+                for export_dir, files in direct_step3_step1_tiffs.items():
+                    ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
+                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
+                    for tiff_path in files:
+                        source_meta = self._get_source_exposure_metadata(tiff_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
+                        cam_model = self._detect_camera_model(tiff_path)
+                        if cam_model:
+                            ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
                 if not ptgui_inputs:
                     self.finished.emit(
                         False,
                         "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
-                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、または THETA Z1 の Step1 TIFF を用意してください。"
+                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff の TIFF を用意してください。"
                     )
                     return
 
                 for export_dir, inputs in ptgui_inputs.items():
                     self._check_abort()
-                    inputs_sorted = sorted(inputs, key=lambda p: Path(p).name)
+                    inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
                     self.progress_update.emit(f"PTGui: {export_dir}")
                     self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
                     metadata_for_export = ptgui_image_metadata.get(export_dir, {})
@@ -1203,7 +1262,19 @@ class WorkerThread(QThread):
                 self.progress_update.emit("✓ Nuke Merge 完了")
                 stitch_output_label = "Nuke Merge (THETA Z1 / Rec2020 TIFF)"
 
-            export_folders_str = [str(p) for p in processed_dirs.values()]
+            export_folders_str = []
+            seen_export_paths = set()
+            for p in processed_dirs.values():
+                out_path = Path(p)
+                if self.run_step1 and out_path.name.startswith("K_CreateHDRI_exported"):
+                    step1_dir = out_path / "step1_tiff"
+                    if step1_dir.is_dir():
+                        out_path = step1_dir
+                out_str = str(out_path)
+                if out_str in seen_export_paths:
+                    continue
+                seen_export_paths.add(out_str)
+                export_folders_str.append(out_str)
             completed_steps = []
             if self.run_step1:
                 completed_steps.append("Step 1: 現像")
