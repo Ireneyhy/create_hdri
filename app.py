@@ -76,13 +76,18 @@ class WorkerThread(QThread):
         run_step3=False,
         run_step4=False,
         delete_step1_after_step2=False,
+        step1_nuke_exe=None,
+        step1_nuke_render_enabled=False,
+        step1_nuke_render_format="tiff",
+        step1_nuke_render_bit_depth="32",
+        step1_delete_base_tiff_after_nuke=False,
         *,
         final_normal_exr=None,
         final_sun_exr=None,
         final_template_path=None,
         final_output_dir=None,
-        chj2_mode=False,
-        chj2_ocioz_path=None,
+        idt_mode=False,
+        idt_ocioz_path=None,
         idt_backend_pref=None,
         idt_nuke_exe=None,
         idt_output_format="exr",
@@ -108,12 +113,19 @@ class WorkerThread(QThread):
         self.run_step3 = run_step3
         self.run_step4 = run_step4
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
+        self.step1_nuke_exe = Path(step1_nuke_exe) if step1_nuke_exe else None
+        self.step1_nuke_render_enabled = bool(step1_nuke_render_enabled)
+        self.step1_nuke_render_format = self._normalize_step1_render_format(step1_nuke_render_format)
+        self.step1_nuke_render_bit_depth = self._normalize_step1_render_bit_depth(step1_nuke_render_bit_depth)
+        if self.step1_nuke_render_format == "tiff" and self.step1_nuke_render_bit_depth == "16":
+            self.step1_nuke_render_bit_depth = "32"
+        self.step1_delete_base_tiff_after_nuke = bool(step1_delete_base_tiff_after_nuke)
         self.final_normal_exr = Path(final_normal_exr) if final_normal_exr else None
         self.final_sun_exr = Path(final_sun_exr) if final_sun_exr else None
         self.final_template_path = Path(final_template_path) if final_template_path else None
         self.final_output_dir = Path(final_output_dir) if final_output_dir else None
-        self.chj2_mode = chj2_mode
-        self.chj2_ocioz_path = Path(chj2_ocioz_path) if chj2_ocioz_path else None
+        self.idt_mode = idt_mode
+        self.idt_ocioz_path = Path(idt_ocioz_path) if idt_ocioz_path else None
         self.idt_backend_pref = idt_backend_pref
         self.idt_nuke_exe = idt_nuke_exe
         self.idt_output_format = self._normalize_idt_output_format(idt_output_format)
@@ -152,6 +164,32 @@ class WorkerThread(QThread):
         if self.idt_output_format == "exr":
             return "EXR 16-bit half" if self.idt_output_bit_depth == "16" else "EXR 32-bit float"
         return "TIFF 16-bit" if self.idt_output_bit_depth == "16" else "TIFF 32-bit float"
+
+    @staticmethod
+    def _normalize_step1_render_format(value):
+        text = str(value or "tiff").strip().lower()
+        return "exr" if text == "exr" else "tiff"
+
+    @staticmethod
+    def _normalize_step1_render_bit_depth(value):
+        text = str(value or "32").strip().lower()
+        return "16" if text == "16" else "32"
+
+    def _step1_render_suffix(self):
+        fmt = self.step1_nuke_render_format
+        depth = self.step1_nuke_render_bit_depth
+        return f"_nuke_{fmt}{depth}"
+
+    def _step1_render_extension(self):
+        return ".exr" if self.step1_nuke_render_format == "exr" else ".tiff"
+
+    def _step1_render_label(self):
+        fmt = "EXR" if self.step1_nuke_render_format == "exr" else "TIFF"
+        if self.step1_nuke_render_format == "exr":
+            depth_label = "16-bit half" if self.step1_nuke_render_bit_depth == "16" else "32-bit float"
+        else:
+            depth_label = "16-bit" if self.step1_nuke_render_bit_depth == "16" else "32-bit float"
+        return f"{fmt} {depth_label}"
 
     def request_abort(self):
         self._abort = True
@@ -217,8 +255,33 @@ class WorkerThread(QThread):
         return str(model).strip().upper()
 
     @staticmethod
+    def _is_chart_footage_path(path_value):
+        try:
+            parts = Path(path_value).parts
+        except Exception:
+            parts = str(path_value).replace("\\", "/").split("/")
+        return any(str(part).lower().endswith("_chart") for part in parts if str(part))
+
+    @staticmethod
     def _is_theta_z1_camera_model(model):
         return WorkerThread._normalize_camera_model(model) in {"RICOH THETA Z1", "THETA Z1"}
+
+    @staticmethod
+    def _is_step1_tiff_dir_name(name):
+        text = str(name or "").strip().lower()
+        return text == "step1_tiff" or text.startswith("step1_tiff_")
+
+    def _get_step1_candidate_dirs(self, export_root):
+        export_root = Path(export_root)
+        candidates = []
+        default_dir = export_root / "step1_tiff"
+        candidates.append(default_dir)
+        if export_root.is_dir():
+            for child in export_root.iterdir():
+                if child.is_dir() and self._is_step1_tiff_dir_name(child.name):
+                    if child not in candidates:
+                        candidates.append(child)
+        return candidates
 
     def _resolve_ptgui_template_for_model(self, camera_model, *, sun_merge_mode=False):
         model_norm = self._normalize_camera_model(camera_model)
@@ -250,6 +313,11 @@ class WorkerThread(QThread):
         base = exr_path.stem
         if lower_name.endswith("_acescg.exr"):
             base = exr_path.name[:-len("_ACEScg.exr")]
+        # Step1 Nuke extra-render naming: *_nuke_exr16/exr32/tiff16/tiff32
+        for suffix in ("_nuke_exr16", "_nuke_exr32", "_nuke_tiff16", "_nuke_tiff32", "_32f"):
+            if base.lower().endswith(suffix):
+                base = base[:-len(suffix)]
+                break
 
         candidates = [
             exr_path.with_name(f"{base}_raw.tiff"),
@@ -259,25 +327,25 @@ class WorkerThread(QThread):
         ]
 
         if exr_path.parent.name.startswith("step2_exr_") or exr_path.parent.name.startswith("step2_tiff_"):
-            step1_dir = exr_path.parent.parent / "step1_tiff"
-            candidates.extend([
-                step1_dir / f"{base}_raw.tiff",
-                step1_dir / f"{base}_raw.tif",
-                step1_dir / f"{base}.tiff",
-                step1_dir / f"{base}.tif",
-            ])
+            for step1_dir in self._get_step1_candidate_dirs(exr_path.parent.parent):
+                candidates.extend([
+                    step1_dir / f"{base}_raw.tiff",
+                    step1_dir / f"{base}_raw.tif",
+                    step1_dir / f"{base}.tiff",
+                    step1_dir / f"{base}.tif",
+                ])
         if exr_path.parent.name.startswith("step3_"):
-            step1_dir = exr_path.parent.parent / "step1_tiff"
-            candidates.extend([
-                step1_dir / f"{base}_raw.tiff",
-                step1_dir / f"{base}_raw.tif",
-                step1_dir / f"{base}.tiff",
-                step1_dir / f"{base}.tif",
-            ])
+            for step1_dir in self._get_step1_candidate_dirs(exr_path.parent.parent):
+                candidates.extend([
+                    step1_dir / f"{base}_raw.tiff",
+                    step1_dir / f"{base}_raw.tif",
+                    step1_dir / f"{base}.tiff",
+                    step1_dir / f"{base}.tif",
+                ])
 
         source_parent = exr_path.parent
         if (
-            source_parent.name == "step1_tiff"
+            self._is_step1_tiff_dir_name(source_parent.name)
             or source_parent.name.startswith("step2_exr_")
             or source_parent.name.startswith("step2_tiff_")
             or source_parent.name.startswith("step3_")
@@ -287,9 +355,12 @@ class WorkerThread(QThread):
             source_parent = source_parent.parent
 
         raw_exts = (".raf", ".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2")
+        raw_base = base[:-4] if base.lower().endswith("_raw") else base
         for ext in raw_exts:
             candidates.append(source_parent / f"{base}{ext}")
             candidates.append(source_parent / f"{base}{ext.upper()}")
+            candidates.append(source_parent / f"{raw_base}{ext}")
+            candidates.append(source_parent / f"{raw_base}{ext.upper()}")
 
         for candidate in candidates:
             if candidate.is_file():
@@ -297,7 +368,6 @@ class WorkerThread(QThread):
         return None
 
     def _resolve_idt_tool(self):
-        pref = (self.idt_backend_pref or os.environ.get("K_HDRI_IDT_TOOL", "nuke")).strip().lower()
         nuke_exe = None
         if self.idt_nuke_exe and Path(self.idt_nuke_exe).is_file():
             nuke_exe = str(self.idt_nuke_exe)
@@ -306,17 +376,9 @@ class WorkerThread(QThread):
             if nuke_versions:
                 nuke_exe = str(next(iter(nuke_versions.values())))
 
-        if pref in ("nuke",):
-            if nuke_exe:
-                return "nuke", nuke_exe
-            return "missing_nuke", None
-
-        if pref in ("auto", ""):
-            if nuke_exe:
-                return "nuke", nuke_exe
-            return "missing_nuke", None
-
-        return "missing_pref", None
+        if nuke_exe:
+            return "nuke", nuke_exe
+        return "missing_nuke", None
 
     def _resolve_stitch_nuke_exe(self):
         if self.stitch_nuke_exe and self.stitch_nuke_exe.is_file():
@@ -325,6 +387,71 @@ class WorkerThread(QThread):
         if nuke_versions:
             return str(next(iter(nuke_versions.values())))
         return None
+
+    def _resolve_step1_nuke_exe(self):
+        if self.step1_nuke_exe and self.step1_nuke_exe.is_file():
+            return str(self.step1_nuke_exe)
+        nuke_versions = self.config.find_nuke_versions()
+        if nuke_versions:
+            return str(next(iter(nuke_versions.values())))
+        return None
+
+    def _render_step1_with_nuke(self, nuke_exe, source_tiff, raw_path):
+        source_tiff = Path(source_tiff)
+        raw_path = Path(raw_path)
+        convert_script = Path(__file__).absolute().parent / "nuke_convert.py"
+        if not convert_script.is_file():
+            self.progress_update.emit(f"  Step1 Nukeレンダースクリプト未検出: {convert_script}")
+            return None
+
+        output_path = source_tiff.with_name(
+            f"{source_tiff.stem}{self._step1_render_suffix()}{self._step1_render_extension()}"
+        )
+        if output_path.exists():
+            try:
+                output_path.unlink()
+            except Exception:
+                pass
+
+        nuke_cmd = [
+            str(nuke_exe),
+            "-t",
+            str(convert_script),
+            "--format",
+            self.step1_nuke_render_format,
+            "--bit-depth",
+            self.step1_nuke_render_bit_depth,
+            str(source_tiff),
+            str(output_path),
+        ]
+        ok = run_command(
+            nuke_cmd,
+            f"Nuke(Step1 {self._step1_render_label()} render)",
+            capture_output=True,
+            isolate_qt=True,
+            should_abort=self.is_aborted,
+        )
+        if not ok:
+            return None
+        if not output_path.is_file():
+            return None
+
+        # Keep camera metadata on converted output for downstream Step3 metadata injection.
+        self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {output_path.name}")
+        run_exiftool(self.config, raw_path, output_path)
+
+        should_keep_base_for_step2 = self.run_step2 and self.idt_mode and self.step1_nuke_render_format == "exr"
+        if self.step1_delete_base_tiff_after_nuke and should_keep_base_for_step2:
+            self.progress_update.emit("  Step1 base TIFF保持: Step2(IDT) で使用するため削除をスキップ")
+        elif self.step1_delete_base_tiff_after_nuke:
+            try:
+                if source_tiff.is_file():
+                    source_tiff.unlink()
+                    self.progress_update.emit(f"  Step1 base TIFF削除: {source_tiff.name}")
+            except Exception as e:
+                self.progress_update.emit(f"  Step1 base TIFF削除失敗: {source_tiff.name} ({e})")
+
+        return output_path
 
     def _run_nuke_merge(self, nuke_exe, output_dir, input_dir=None):
         output_dir = Path(output_dir)
@@ -606,7 +733,7 @@ class WorkerThread(QThread):
     def _normalize_export_root(self, path_value):
         path = Path(path_value)
         if (
-            path.name == "step1_tiff"
+            self._is_step1_tiff_dir_name(path.name)
             or path.name.startswith("step2_exr_")
             or path.name.startswith("step2_tiff_")
             or path.name.startswith("step3_")
@@ -621,7 +748,7 @@ class WorkerThread(QThread):
         seen = set()
         for _raw_path, tiff_path, _export_dir in raw_items:
             tiff_path = Path(tiff_path)
-            if tiff_path.parent.name != "step1_tiff":
+            if not self._is_step1_tiff_dir_name(tiff_path.parent.name):
                 continue
             if tiff_path in seen:
                 continue
@@ -704,7 +831,7 @@ class WorkerThread(QThread):
             tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff")]
             exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr"]
             allow_direct_step3 = self.run_step3 and not (self.run_step1 or self.run_step2)
-            allow_direct_step2_idt = self.run_step2 and self.chj2_mode and (not self.run_step1)
+            allow_direct_step2_idt = self.run_step2 and self.idt_mode and (not self.run_step1)
 
             self._emit_file_preview("RAW候補", sorted(raw_files))
             self._emit_file_preview("TIFF候補", sorted(tiff_files))
@@ -727,13 +854,15 @@ class WorkerThread(QThread):
             direct_step3_acescg_tiffs = {}
             direct_step2_tiffs = {}
             direct_step3_rec2020_tiffs = {}
-            direct_step3_step1_tiffs = {}
+            direct_step3_step1_inputs = {}
             if allow_direct_step3:
                 acescg_exrs = sorted(
                     [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
                     key=lambda p: str(p),
                 )
                 for exr_path in acescg_exrs:
+                    if self._is_chart_footage_path(exr_path):
+                        continue
                     direct_step3_exrs.setdefault(exr_path.parent, []).append(exr_path)
                 acescg_tiffs = sorted(
                     [
@@ -743,19 +872,28 @@ class WorkerThread(QThread):
                     key=lambda p: str(p),
                 )
                 for tiff_path in acescg_tiffs:
+                    if self._is_chart_footage_path(tiff_path):
+                        continue
                     direct_step3_acescg_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
                 rec2020_tiffs = sorted(
                     [f for f in tiff_files if f.stem.lower().endswith("_rec2020")],
                     key=lambda p: str(p),
                 )
                 for tiff_path in rec2020_tiffs:
+                    if self._is_chart_footage_path(tiff_path):
+                        continue
                     direct_step3_rec2020_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
-                step1_tiffs = sorted(
-                    [f for f in tiff_files if f.parent.name == "step1_tiff"],
+                step1_inputs = sorted(
+                    [
+                        f for f in (tiff_files + exr_files)
+                        if self._is_step1_tiff_dir_name(f.parent.name)
+                    ],
                     key=lambda p: str(p),
                 )
-                for tiff_path in step1_tiffs:
-                    direct_step3_step1_tiffs.setdefault(tiff_path.parent, []).append(tiff_path)
+                for image_path in step1_inputs:
+                    if self._is_chart_footage_path(image_path):
+                        continue
+                    direct_step3_step1_inputs.setdefault(image_path.parent, []).append(image_path)
             if allow_direct_step2_idt:
                 direct_tiffs = sorted(tiff_files, key=lambda p: str(p))
                 for tiff_path in direct_tiffs:
@@ -767,6 +905,12 @@ class WorkerThread(QThread):
             if self.run_step1:
                 # Stage 1: RAW -> TIFF
                 self.progress_update.emit("\nStep 1/3: 現像（RAW→TIFF）開始")
+                step1_nuke_exe = None
+                if self.step1_nuke_render_enabled:
+                    step1_nuke_exe = self._resolve_step1_nuke_exe()
+                    if not step1_nuke_exe:
+                        self.finished.emit(False, "Step 1 failed: Nuke追加レンダー用のNuke実行ファイルが見つかりません。")
+                        return
                 for i, raw_path in enumerate(raw_files, 1):
                     self._check_abort()
                     directory = raw_path.parent
@@ -778,7 +922,7 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
                     used_libraw = False
 
-                    if self.chj2_mode or self.workflow != "darktable":
+                    if self.idt_mode or self.workflow != "darktable":
                         used_libraw = True
                         camera_model = self._detect_camera_model(raw_path)
                         is_theta_z1 = self._normalize_camera_model(camera_model) in {"RICOH THETA Z1", "THETA Z1"}
@@ -792,7 +936,7 @@ class WorkerThread(QThread):
                             raw_path,
                             self._get_step1_export_dir(export_dir),
                             libraw_color_suffix,
-                            chj2_mode=self.chj2_mode,
+                            idt_mode=self.idt_mode,
                             camera_model=camera_model,
                             should_abort=self.is_aborted,
                         )
@@ -814,8 +958,27 @@ class WorkerThread(QThread):
                         self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {final_tiff.name}")
                         run_exiftool(self.config, raw_path, final_tiff)
 
+                    base_tiff = final_tiff
+                    if self.step1_nuke_render_enabled:
+                        self.progress_update.emit(f"  Nuke追加レンダー: {final_tiff.name} -> {self._step1_render_label()}")
+                        rendered_output = self._render_step1_with_nuke(step1_nuke_exe, final_tiff, raw_path)
+                        if not rendered_output:
+                            self.finished.emit(False, f"Step 1 failed: Nuke追加レンダーに失敗しました: {raw_path.name}")
+                            return
+                        if (
+                            self.run_step2
+                            and self.idt_mode
+                            and Path(rendered_output).suffix.lower() == ".exr"
+                        ):
+                            self.progress_update.emit(
+                                "  Step2(IDT)有効のため、Step1のNuke EXRは追加出力のみ扱い（Step2入力はbase TIFF）"
+                            )
+                            final_tiff = base_tiff
+                        else:
+                            final_tiff = rendered_output
+
                     raw_items.append((raw_path, final_tiff, export_dir))
-                    self.progress_update.emit(f"✓ TIFF作成: {raw_path.name}")
+                    self.progress_update.emit(f"✓ Step1作成: {raw_path.name}")
             elif self.run_step2 or self.run_step3:
                 self.progress_update.emit("\nTIFFを検索中...")
                 for raw_path in raw_files:
@@ -849,11 +1012,11 @@ class WorkerThread(QThread):
                             not direct_step3_exrs
                             and not direct_step3_acescg_tiffs
                             and not direct_step3_rec2020_tiffs
-                            and not direct_step3_step1_tiffs
+                            and not direct_step3_step1_inputs
                         ):
                             self.finished.emit(
                                 False,
-                                "Step 3 用の入力(ACEScg EXR/TIFF、THETA *_rec2020 TIFF、または step1_tiff の TIFF)が見つかりません。"
+                                "Step 3 用の入力(ACEScg EXR/TIFF、THETA *_rec2020 TIFF、または step1_tiff* の画像)が見つかりません。"
                             )
                             return
                         for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
@@ -862,29 +1025,23 @@ class WorkerThread(QThread):
                             self.progress_update.emit(f"Step3 直接入力(ACEScg TIFF): {export_dir} ({len(files)} files)")
                         for export_dir, files in sorted(direct_step3_rec2020_tiffs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
-                        for export_dir, files in sorted(direct_step3_step1_tiffs.items(), key=lambda kv: str(kv[0])):
-                            self.progress_update.emit(f"Step3 直接入力(Step1 TIFF): {export_dir} ({len(files)} files)")
+                        for export_dir, files in sorted(direct_step3_step1_inputs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(Step1 image): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
 
             # Stage 2: IDT or metadata copy
             idt_tool = None
-            if self.run_step2 and self.chj2_mode:
+            if self.run_step2 and self.idt_mode:
                 self._check_abort()
-                if not self.chj2_ocioz_path or not self.chj2_ocioz_path.is_file():
+                if not self.idt_ocioz_path or not self.idt_ocioz_path.is_file():
                     self.finished.emit(False, "IDT mode enabled but OCIOZ path is not set/valid")
                     return
 
                 idt_tool, tool_path = self._resolve_idt_tool()
                 if idt_tool == "missing_nuke":
                     self.finished.emit(False, "Nuke backend が選択されていますが、Nuke 実行ファイルが見つかりません。")
-                    return
-                if idt_tool == "missing_pref":
-                    self.finished.emit(
-                        False,
-                        "IDT は Nuke backend のみ対応しています。",
-                    )
                     return
 
                 tool_label_map = {
@@ -943,12 +1100,12 @@ class WorkerThread(QThread):
                             ok = run_command(
                                 nuke_cmd,
                                 f"Nuke(IDT→{self.ocio_output_space} {self._idt_output_label()})",
-                                capture_output=False,
+                                capture_output=True,
                                 isolate_qt=True,
                                 should_abort=self.is_aborted,
                             )
                         else:
-                            self.finished.emit(False, f"Step 2 failed: unsupported IDT backend '{idt_tool}'")
+                            self.finished.emit(False, "Step 2 failed: IDT は Nuke backend のみ対応しています。")
                             return
 
                         if not ok:
@@ -998,6 +1155,7 @@ class WorkerThread(QThread):
                 ptgui_camera_models = {}
                 ptgui_image_metadata = {}
                 step3_run_export_dirs = {}
+                step3_export_is_sun = {}
 
                 def _resolve_ptgui_export_dir(source_export_dir):
                     export_root = Path(self._normalize_export_root(source_export_dir))
@@ -1014,12 +1172,18 @@ class WorkerThread(QThread):
                         ptgui_export_dir = self._get_step3_export_dir(export_root, "ptgui")
                         ptgui_export_dir.mkdir(parents=True, exist_ok=True)
                     step3_run_export_dirs[export_root] = ptgui_export_dir
+                    step3_export_is_sun[ptgui_export_dir] = any(
+                        str(part).lower().endswith("_sun") for part in export_root.parts
+                    )
                     return ptgui_export_dir
 
-                if self.chj2_mode:
+                if self.idt_mode:
                     step2_suffix = self._idt_output_suffix()
                     step2_label = "EXR" if step2_suffix == ".exr" else "TIFF"
                     for raw_path, _tiff_path, export_dir in raw_items:
+                        if self._is_chart_footage_path(raw_path):
+                            self.progress_update.emit(f"  skip(chart): {Path(raw_path).name}")
+                            continue
                         export_root = self._normalize_export_root(export_dir)
                         step2_export_dir = step2_run_export_dirs.get(export_root)
                         if step2_export_dir is None:
@@ -1040,10 +1204,13 @@ class WorkerThread(QThread):
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
                 step1_ptgui_inputs = 0
-                if not self.chj2_mode:
+                if not self.idt_mode:
                     for raw_path, tiff_path, export_dir in raw_items:
                         tiff_path = Path(tiff_path)
                         if not tiff_path.is_file():
+                            continue
+                        if self._is_chart_footage_path(raw_path) or self._is_chart_footage_path(tiff_path):
+                            self.progress_update.emit(f"  skip(chart): {tiff_path.name}")
                             continue
                         ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(tiff_path)
@@ -1061,8 +1228,16 @@ class WorkerThread(QThread):
 
                 for export_dir, files in direct_step3_exrs.items():
                     ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
+                    keep_files = []
                     for exr_path in files:
+                        if self._is_chart_footage_path(exr_path):
+                            self.progress_update.emit(f"  skip(chart): {Path(exr_path).name}")
+                            continue
+                        keep_files.append(exr_path)
+                    if not keep_files:
+                        continue
+                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
+                    for exr_path in keep_files:
                         source_path = self._find_exposure_source_for_exr(exr_path)
                         if not source_path:
                             continue
@@ -1074,8 +1249,16 @@ class WorkerThread(QThread):
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_acescg_tiffs.items():
                     ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
+                    keep_files = []
                     for tiff_path in files:
+                        if self._is_chart_footage_path(tiff_path):
+                            self.progress_update.emit(f"  skip(chart): {Path(tiff_path).name}")
+                            continue
+                        keep_files.append(tiff_path)
+                    if not keep_files:
+                        continue
+                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
+                    for tiff_path in keep_files:
                         source_meta = self._get_source_exposure_metadata(tiff_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
@@ -1086,6 +1269,9 @@ class WorkerThread(QThread):
                     ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                     theta_inputs = []
                     for tiff_path in files:
+                        if self._is_chart_footage_path(tiff_path):
+                            self.progress_update.emit(f"  skip(chart): {Path(tiff_path).name}")
+                            continue
                         cam_model = self._detect_camera_model(tiff_path)
                         if not self._is_theta_z1_camera_model(cam_model):
                             self.progress_update.emit(f"  skip(non-theta rec2020): {Path(tiff_path).name}")
@@ -1098,14 +1284,32 @@ class WorkerThread(QThread):
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                     if theta_inputs:
                         ptgui_inputs.setdefault(ptgui_export_dir, []).extend(theta_inputs)
-                for export_dir, files in direct_step3_step1_tiffs.items():
+                for export_dir, files in direct_step3_step1_inputs.items():
                     ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(files)
-                    for tiff_path in files:
-                        source_meta = self._get_source_exposure_metadata(tiff_path)
+                    keep_files = []
+                    for image_path in files:
+                        if self._is_chart_footage_path(image_path):
+                            self.progress_update.emit(f"  skip(chart): {Path(image_path).name}")
+                            continue
+                        keep_files.append(image_path)
+                    if not keep_files:
+                        continue
+                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
+                    for image_path in keep_files:
+                        meta_source_path = image_path
+                        if Path(image_path).suffix.lower() == ".exr":
+                            resolved = self._find_exposure_source_for_exr(image_path)
+                            if resolved:
+                                meta_source_path = resolved
+                                self.progress_update.emit(
+                                    f"  Step1 EXR metadata source: {Path(image_path).name} -> {Path(meta_source_path).name}"
+                                )
+                        source_meta = self._get_source_exposure_metadata(meta_source_path)
                         if source_meta:
-                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
-                        cam_model = self._detect_camera_model(tiff_path)
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(image_path).name] = source_meta
+                        cam_model = self._detect_camera_model(meta_source_path)
+                        if not cam_model:
+                            cam_model = self._detect_camera_model(image_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
@@ -1113,7 +1317,7 @@ class WorkerThread(QThread):
                     self.finished.emit(
                         False,
                         "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
-                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff の TIFF を用意してください。"
+                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff* の画像を用意してください。"
                     )
                     return
 
@@ -1137,6 +1341,7 @@ class WorkerThread(QThread):
                     camera_models = ptgui_camera_models.get(export_dir, set())
                     model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
                     theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
+                    export_is_sun = step3_export_is_sun.get(export_dir, self.sun_merge_mode)
                     template_path = None
                     if self.ptgui_template_override_path:
                         if not self.ptgui_template_override_path.is_file():
@@ -1157,7 +1362,7 @@ class WorkerThread(QThread):
                         self.progress_update.emit(
                             f"  PTGuiテンプレート候補(THETA): {expected_template}"
                         )
-                    elif self.sun_merge_mode:
+                    elif export_is_sun:
                         expected_template_obj = self.ptgui_sun_template_path
                         expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
                         template_path = self._resolve_ptgui_template_for_model(
@@ -1193,7 +1398,7 @@ class WorkerThread(QThread):
                         self.config,
                         export_dir,
                         inputs_sorted,
-                        output_ext=("tiff" if (self.chj2_mode and self.idt_output_format == "tiff") else "exr"),
+                        output_ext=("tiff" if (self.idt_mode and self.idt_output_format == "tiff") else "exr"),
                         project_template=template_path,
                         should_abort=self.is_aborted,
                         image_metadata_by_filename=metadata_for_export,
@@ -1295,8 +1500,10 @@ class WorkerThread(QThread):
                 if self.workflow == "darktable":
                     output_lines.append("  - Rec.2020 TIFF (Darktable)")
                 else:
-                    output_lines.append("  - TIFF")
-            if self.run_step2 and self.chj2_mode:
+                    output_lines.append("  - LibRaw base TIFF (16-bit)")
+                    if self.step1_nuke_render_enabled:
+                        output_lines.append(f"  - Nuke render {self._step1_render_label()}")
+            if self.run_step2 and self.idt_mode:
                 output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
@@ -1462,6 +1669,25 @@ class MainWindow(QMainWindow):
             )
         self.workflow_combo.currentIndexChanged.connect(self.on_workflow_changed)
         workflow_layout.addWidget(self.workflow_combo)
+        self.step1_nuke_render_checkbox = QCheckBox("Nukeで追加レンダーを実行")
+        self.step1_nuke_render_checkbox.setChecked(False)
+        self.step1_nuke_render_checkbox.toggled.connect(lambda _checked: self.update_step_sections_enabled())
+        workflow_layout.addWidget(self.step1_nuke_render_checkbox)
+        step1_render_format_label = QLabel("Step1 Nuke出力フォーマット")
+        workflow_layout.addWidget(step1_render_format_label)
+        self.step1_nuke_format_combo = QComboBox()
+        self.step1_nuke_format_combo.addItem("TIFF", "tiff")
+        self.step1_nuke_format_combo.addItem("EXR", "exr")
+        self.step1_nuke_format_combo.currentIndexChanged.connect(self.on_step1_nuke_format_changed)
+        workflow_layout.addWidget(self.step1_nuke_format_combo)
+        step1_render_bit_depth_label = QLabel("Step1 Nuke出力ビット深度")
+        workflow_layout.addWidget(step1_render_bit_depth_label)
+        self.step1_nuke_bit_depth_combo = QComboBox()
+        workflow_layout.addWidget(self.step1_nuke_bit_depth_combo)
+        self._refresh_step1_nuke_bit_depth_options()
+        self.step1_delete_base_tiff_checkbox = QCheckBox("追加レンダー後にLibRawの16-bit TIFFを削除")
+        self.step1_delete_base_tiff_checkbox.setChecked(False)
+        workflow_layout.addWidget(self.step1_delete_base_tiff_checkbox)
         self.workflow_group.setLayout(workflow_layout)
         layout.addWidget(self.workflow_group)
 
@@ -1810,6 +2036,9 @@ class MainWindow(QMainWindow):
     def on_idt_output_format_changed(self):
         self._refresh_idt_output_bit_depth_options()
 
+    def on_step1_nuke_format_changed(self):
+        self._refresh_step1_nuke_bit_depth_options()
+
     def _refresh_idt_output_bit_depth_options(self):
         selected_format = self.idt_output_format_combo.currentData()
         selected_depth = self.idt_output_bit_depth_combo.currentData()
@@ -1824,6 +2053,20 @@ class MainWindow(QMainWindow):
         idx = self.idt_output_bit_depth_combo.findData(selected_depth)
         self.idt_output_bit_depth_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.idt_output_bit_depth_combo.blockSignals(False)
+
+    def _refresh_step1_nuke_bit_depth_options(self):
+        selected_format = self.step1_nuke_format_combo.currentData()
+        selected_depth = self.step1_nuke_bit_depth_combo.currentData()
+        self.step1_nuke_bit_depth_combo.blockSignals(True)
+        self.step1_nuke_bit_depth_combo.clear()
+        if selected_format == "exr":
+            self.step1_nuke_bit_depth_combo.addItem("16-bit half", "16")
+            self.step1_nuke_bit_depth_combo.addItem("32-bit float", "32")
+        else:
+            self.step1_nuke_bit_depth_combo.addItem("32-bit float", "32")
+        idx = self.step1_nuke_bit_depth_combo.findData(selected_depth)
+        self.step1_nuke_bit_depth_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.step1_nuke_bit_depth_combo.blockSignals(False)
 
     def _create_step_toggle(self, step_name):
         button = QPushButton("OFF")
@@ -1881,6 +2124,13 @@ class MainWindow(QMainWindow):
         run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         darktable_selected = self.workflow_combo.currentData() == "darktable"
         self.workflow_combo.setEnabled(run_step1)
+        self.step1_nuke_render_checkbox.setEnabled(run_step1)
+        step1_nuke_opts_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
+        self.step1_nuke_format_combo.setEnabled(step1_nuke_opts_enabled)
+        self.step1_nuke_bit_depth_combo.setEnabled(step1_nuke_opts_enabled)
+        if not step1_nuke_opts_enabled and self.step1_delete_base_tiff_checkbox.isChecked():
+            self.step1_delete_base_tiff_checkbox.setChecked(False)
+        self.step1_delete_base_tiff_checkbox.setEnabled(step1_nuke_opts_enabled)
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
         if not step2_enabled and self.delete_step1_after_step2_checkbox.isChecked():
@@ -2000,6 +2250,46 @@ class MainWindow(QMainWindow):
         is_bracket = any(part.lower().endswith("_bracket") for part in parts)
         if is_bracket:
             return "bracket"
+
+        # Parent folder input support:
+        # If the selected path itself does not include *_sun/*_bracket,
+        # scan descendant directory names to infer merge mode.
+        root = Path(text)
+        if not root.is_dir():
+            return None
+
+        saw_bracket_descendant = False
+        scanned_dirs = 0
+        max_scan_dirs = 8000
+        try:
+            for current_root, dirnames, _filenames in os.walk(root):
+                scanned_dirs += 1
+                current_name = Path(current_root).name.lower()
+                if current_name.endswith("_sun"):
+                    return "sun"
+                if current_name.endswith("_bracket"):
+                    saw_bracket_descendant = True
+
+                pruned = []
+                for dirname in dirnames:
+                    lowered = dirname.lower()
+                    if lowered.endswith("_sun"):
+                        return "sun"
+                    if lowered.endswith("_bracket"):
+                        saw_bracket_descendant = True
+                    # Skip generated output trees and hidden dirs while scanning.
+                    if lowered.startswith("k_createhdri_exported") or lowered.startswith("."):
+                        continue
+                    pruned.append(dirname)
+                dirnames[:] = pruned
+
+                if scanned_dirs >= max_scan_dirs:
+                    break
+        except Exception:
+            return None
+
+        if saw_bracket_descendant:
+            return "bracket"
         return None
 
     @staticmethod
@@ -2014,6 +2304,17 @@ class MainWindow(QMainWindow):
 
         workflow = self.workflow_combo.currentData()
         run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
+        step1_nuke_render_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
+        step1_nuke_render_format = str(self.step1_nuke_format_combo.currentData() or "tiff").strip().lower()
+        step1_nuke_render_bit_depth = str(self.step1_nuke_bit_depth_combo.currentData() or "32").strip()
+        if step1_nuke_render_format not in ("tiff", "exr"):
+            step1_nuke_render_format = "tiff"
+        if step1_nuke_render_bit_depth not in ("16", "32"):
+            step1_nuke_render_bit_depth = "32"
+        if step1_nuke_render_format == "tiff":
+            step1_nuke_render_bit_depth = "32"
+        step1_delete_base_tiff_after_nuke = step1_nuke_render_enabled and self.step1_delete_base_tiff_checkbox.isChecked()
+        step1_nuke_exe = None
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         stitch_nuke_exe = None
         nuke_merge_ocio_path = None
@@ -2092,6 +2393,28 @@ class MainWindow(QMainWindow):
                 idt_output_format = "exr"
             if idt_output_bit_depth not in ("16", "32"):
                 idt_output_bit_depth = "16"
+
+        if step1_nuke_render_enabled:
+            selected = self.nuke_combo.currentData()
+            if isinstance(selected, str) and selected.startswith("nuke::"):
+                step1_nuke_exe = selected.split("::", 1)[1]
+            else:
+                nuke_versions = self.config.find_nuke_versions()
+                if nuke_versions:
+                    step1_nuke_exe = str(next(iter(nuke_versions.values())))
+            if not step1_nuke_exe or not Path(step1_nuke_exe).is_file():
+                QMessageBox.critical(
+                    self, "Step1 Nukeレンダーエラー",
+                    "Step1 で Nuke追加レンダーを選択しましたが、Nuke 実行ファイルが見つかりません。"
+                )
+                return
+            convert_script = Path(__file__).absolute().parent / "nuke_convert.py"
+            if not convert_script.is_file():
+                QMessageBox.critical(
+                    self, "Step1 Nukeレンダーエラー",
+                    f"Nukeレンダースクリプトが見つかりません:\n{convert_script}"
+                )
+                return
 
         # Validate darktable if selected
         if workflow == "darktable":
@@ -2186,7 +2509,7 @@ class MainWindow(QMainWindow):
             return None
 
         uses_libraw = run_step1 and (apply_ocio or workflow != "darktable")
-        requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui")
+        requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui") or step1_nuke_render_enabled
         missing_tools = []
 
         if uses_libraw:
@@ -2243,6 +2566,12 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"IDT output: {fmt_label} / {depth_label}\n")
             if self.delete_step1_after_step2_checkbox.isChecked():
                 self.log_text.append("Step2後に Step1 TIFF を削除: ON\n")
+        if run_step1 and step1_nuke_render_enabled:
+            format_label = "EXR" if step1_nuke_render_format == "exr" else "TIFF"
+            depth_label = "16-bit" if step1_nuke_render_bit_depth == "16" else "32-bit"
+            self.log_text.append(f"Step1 Nuke追加レンダー: {format_label} / {depth_label}\n")
+            if step1_delete_base_tiff_after_nuke:
+                self.log_text.append("Step1: 追加レンダー後にLibRaw 16-bit TIFFを削除: ON\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
@@ -2282,12 +2611,17 @@ class MainWindow(QMainWindow):
             run_step3=run_step3,
             run_step4=run_step4,
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
+            step1_nuke_exe=step1_nuke_exe,
+            step1_nuke_render_enabled=step1_nuke_render_enabled,
+            step1_nuke_render_format=step1_nuke_render_format,
+            step1_nuke_render_bit_depth=step1_nuke_render_bit_depth,
+            step1_delete_base_tiff_after_nuke=step1_delete_base_tiff_after_nuke,
             final_normal_exr=final_normal_exr,
             final_sun_exr=final_sun_exr,
             final_template_path=final_template_path,
             final_output_dir=final_output_dir,
-            chj2_mode=apply_ocio,
-            chj2_ocioz_path=ocioz_path,
+            idt_mode=apply_ocio,
+            idt_ocioz_path=ocioz_path,
             idt_backend_pref=idt_backend_pref,
             idt_nuke_exe=idt_nuke_exe,
             idt_output_format=idt_output_format,

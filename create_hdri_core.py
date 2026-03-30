@@ -837,7 +837,7 @@ def process_with_libraw(
     export_dir,
     color_suffix=None,
     *,
-    chj2_mode=False,
+    idt_mode=False,
     camera_model=None,
     should_abort=None,
 ):
@@ -889,7 +889,7 @@ def process_with_libraw(
     if theta_z1_mode:
         purpose = "LibRaw(THETA_Z1_REC2020_709)"
     else:
-        purpose = "LibRaw(IDT)" if chj2_mode else "LibRaw"
+        purpose = "LibRaw(IDT)" if idt_mode else "LibRaw"
     if not run_command(dcraw_cmd, purpose, should_abort=should_abort):
         return None
 

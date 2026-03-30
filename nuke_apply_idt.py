@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Nuke headless OCIO conversion for CHJ2 ingestion.
+"""Nuke headless OCIO conversion for IDT ingestion.
 
 Usage (called via `NukeXX.X -t`):
   nuke_apply_idt.py <working_space> <ocio_out> [--format exr|tiff] [--bit-depth 16|32]
