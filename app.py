@@ -1772,7 +1772,8 @@ class MainWindow(QMainWindow):
 
         self.final_normal_exr_input = QLineEdit()
         self.final_normal_exr_input.setPlaceholderText("通常 panorama EXR")
-        self.final_normal_exr_browse_btn = QPushButton("通常EXR参照…")
+        self.final_normal_exr_input.editingFinished.connect(self.on_final_normal_exr_changed)
+        self.final_normal_exr_browse_btn = QPushButton("参照…")
         self.final_normal_exr_browse_btn.clicked.connect(self.browse_final_normal_exr)
         final_normal_layout = QHBoxLayout()
         final_normal_layout.addWidget(self.final_normal_exr_input)
@@ -1781,7 +1782,7 @@ class MainWindow(QMainWindow):
 
         self.final_sun_exr_input = QLineEdit()
         self.final_sun_exr_input.setPlaceholderText("sun panorama EXR")
-        self.final_sun_exr_browse_btn = QPushButton("Sun EXR参照…")
+        self.final_sun_exr_browse_btn = QPushButton("参照…")
         self.final_sun_exr_browse_btn.clicked.connect(self.browse_final_sun_exr)
         final_sun_layout = QHBoxLayout()
         final_sun_layout.addWidget(self.final_sun_exr_input)
@@ -1790,7 +1791,7 @@ class MainWindow(QMainWindow):
 
         self.final_output_dir_input = QLineEdit()
         self.final_output_dir_input.setPlaceholderText("出力フォルダ（任意、未指定なら step4_nuke_finalize）")
-        self.final_output_dir_browse_btn = QPushButton("出力先参照…")
+        self.final_output_dir_browse_btn = QPushButton("参照…")
         self.final_output_dir_browse_btn.clicked.connect(self.browse_final_output_dir)
         final_output_layout = QHBoxLayout()
         final_output_layout.addWidget(self.final_output_dir_input)
@@ -1899,6 +1900,7 @@ class MainWindow(QMainWindow):
         )
         if file_path:
             self.final_normal_exr_input.setText(file_path)
+            self._auto_fill_final_sun_exr_from_normal()
 
     def browse_final_sun_exr(self):
         start_dir = str(Path(self.final_sun_exr_input.text()).parent) if self.final_sun_exr_input.text().strip() else str(Path.home())
@@ -1910,6 +1912,46 @@ class MainWindow(QMainWindow):
         )
         if file_path:
             self.final_sun_exr_input.setText(file_path)
+
+    def on_final_normal_exr_changed(self):
+        self._auto_fill_final_sun_exr_from_normal()
+
+    @staticmethod
+    def _derive_sun_exr_from_normal_path(normal_path):
+        path = Path(str(normal_path or "").strip())
+        if not str(path):
+            return None
+
+        parts = list(path.parts)
+        if not parts:
+            return None
+
+        replaced = False
+        out_parts = []
+        for part in parts:
+            text = str(part)
+            low = text.lower()
+            if low.endswith("_bracket") and not low.endswith("_bracket_sun"):
+                out_parts.append(f"{text}_sun")
+                replaced = True
+            else:
+                out_parts.append(text)
+
+        if not replaced:
+            return None
+        return str(Path(*out_parts))
+
+    def _auto_fill_final_sun_exr_from_normal(self):
+        normal_path = self.final_normal_exr_input.text().strip()
+        if not normal_path:
+            return None
+
+        derived = self._derive_sun_exr_from_normal_path(normal_path)
+        if not derived:
+            return None
+
+        self.final_sun_exr_input.setText(derived)
+        return derived
 
     def browse_final_output_dir(self):
         directory = QFileDialog.getExistingDirectory(
@@ -2477,6 +2519,8 @@ class MainWindow(QMainWindow):
                     )
                     return
 
+        if run_step4 and (not self.final_sun_exr_input.text().strip()):
+            self._auto_fill_final_sun_exr_from_normal()
         final_template_path = self.final_template_input.text().strip() or None
         final_normal_exr = self.final_normal_exr_input.text().strip() or None
         final_sun_exr = self.final_sun_exr_input.text().strip() or None
