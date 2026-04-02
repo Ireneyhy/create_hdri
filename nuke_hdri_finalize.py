@@ -137,17 +137,24 @@ def _configure_write_nodes(output_dir, stem_prefix):
 
 def main():
     if len(sys.argv) < 5:
-        print("Usage: Nuke -t nuke_hdri_finalize.py <template_nk> <normal_exr> <sun_exr> <output_dir> [output_stem]")
+        print(
+            "Usage: Nuke -t nuke_hdri_finalize.py <template_nk> <normal_exr> <sun_exr> <output_dir> [output_stem]"
+        )
         sys.exit(1)
 
     template_nk = sys.argv[1]
     normal_exr = sys.argv[2]
     sun_exr = sys.argv[3]
     output_dir = Path(sys.argv[4])
-    output_stem = sys.argv[5] if len(sys.argv) >= 6 else "hdr_sun_merge"
+    output_stem = (
+        os.environ.get("K_HDRI_FINAL_OUTPUT_STEM")
+        or (sys.argv[5] if len(sys.argv) >= 6 else None)
+        or "hdr_sun_merge"
+    )
 
     nuke.scriptOpen(template_nk)
     print(f"[INFO] Opened template: {template_nk}")
+    print(f"[INFO] Output stem: {output_stem}")
 
     read_normal = _set_knob("Read2", "file", Path(normal_exr).as_posix())
     read_sun = _set_knob("Read3", "file", Path(sun_exr).as_posix())
