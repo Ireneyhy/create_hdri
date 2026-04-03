@@ -7,7 +7,10 @@ import os
 import re
 import shutil
 import subprocess
+import zipfile
+from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 # Add pipeline packages path to sys.path if it exists
 if "K_PIPELINE_PACKAGES_PATH" in os.environ:
@@ -70,17 +73,31 @@ def derive_step4_output_dir_from_normal_exr(normal_exr_path):
     if not k_show:
         return None
 
+    parts = [str(p).strip() for p in normal_path.parts if str(p).strip()]
+    lower_parts = [p.lower() for p in parts]
+
     sequence_name = None
-    for part in normal_path.parts:
-        text = str(part).strip()
-        if re.match(r"^[A-Za-z0-9]+_\d{4}-\d{2}$", text):
-            sequence_name = text
-            break
+    if "hdr" in lower_parts:
+        idx = lower_parts.index("hdr")
+        if idx + 1 < len(parts):
+            candidate = parts[idx + 1]
+            if "_" in candidate:
+                sequence_name = candidate
+
+    # Fallback for legacy/atypical paths not rooted at ".../HDR/<show_seq>/...".
+    if not sequence_name:
+        for part in parts:
+            text = str(part).strip()
+            if re.match(r"^[A-Za-z0-9]+_[0-9]{4}-.+$", text):
+                sequence_name = text
+                break
     if not sequence_name:
         return None
 
-    # CHJ2_2015-16 -> 2015-16
+    # CHJ2_2015-16 -> 2015-16, CHJ2_2015-EX013 -> 2015-EX013
     sequence_bucket = sequence_name.split("_", 1)[1] if "_" in sequence_name else sequence_name
+    if not sequence_bucket:
+        return None
     return Path(k_show) / "Hdris" / sequence_bucket
 
 
@@ -111,6 +128,113 @@ def select_preferred_nuke_version(nuke_versions):
     return best_display, best_exe
 
 
+def _xlsx_col_name(col_index_1_based):
+    n = int(col_index_1_based)
+    chars = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars)) or "A"
+
+
+def write_simple_xlsx(report_path, headers, rows):
+    """Write a minimal single-sheet .xlsx without third-party dependencies."""
+    report_path = Path(report_path)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    table = [list(headers or [])] + [list(row) for row in (rows or [])]
+    max_cols = max((len(r) for r in table), default=1)
+    max_rows = max(len(table), 1)
+    dim_ref = f"A1:{_xlsx_col_name(max_cols)}{max_rows}"
+
+    row_xml = []
+    for ridx, row in enumerate(table, start=1):
+        cells = []
+        for cidx in range(1, max_cols + 1):
+            value = row[cidx - 1] if cidx - 1 < len(row) else ""
+            text = "" if value is None else str(value)
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            ref = f"{_xlsx_col_name(cidx)}{ridx}"
+            cells.append(
+                f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(text)}</t></is></c>'
+            )
+        row_xml.append(f'<row r="{ridx}">{"".join(cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<dimension ref="{dim_ref}"/>'
+        "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>"
+        "<sheetFormatPr defaultRowHeight=\"15\"/>"
+        f"<sheetData>{''.join(row_xml)}</sheetData>"
+        "</worksheet>"
+    )
+
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        "</Types>"
+    )
+
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+
+    workbook_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+        "</Relationships>"
+    )
+
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
+        "<fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills>"
+        "<borders count=\"1\"><border/></borders>"
+        "<cellStyleXfs count=\"1\"><xf/></cellStyleXfs>"
+        "<cellXfs count=\"1\"><xf xfId=\"0\"/></cellXfs>"
+        "</styleSheet>"
+    )
+
+    with zipfile.ZipFile(report_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types_xml)
+        zf.writestr("_rels/.rels", rels_xml)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+
+    return report_path
+
+
 class WorkerThread(QThread):
     """Worker thread for processing files without blocking the UI."""
     progress_update = Signal(str)
@@ -133,6 +257,8 @@ class WorkerThread(QThread):
         run_step2=False,
         run_step3=False,
         run_step4=False,
+        auto_step4_chj2=False,
+        chj2_mode=False,
         delete_step1_after_step2=False,
         step1_nuke_exe=None,
         step1_nuke_render_enabled=False,
@@ -170,6 +296,9 @@ class WorkerThread(QThread):
         self.run_step2 = run_step2
         self.run_step3 = run_step3
         self.run_step4 = run_step4
+        self.auto_step4_chj2 = bool(auto_step4_chj2)
+        self.chj2_mode = bool(chj2_mode)
+        self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
         self.step1_nuke_exe = Path(step1_nuke_exe) if step1_nuke_exe else None
         self.step1_nuke_render_enabled = bool(step1_nuke_render_enabled)
@@ -222,6 +351,19 @@ class WorkerThread(QThread):
         if self.idt_output_format == "exr":
             return "EXR 16-bit half" if self.idt_output_bit_depth == "16" else "EXR 32-bit float"
         return "TIFF 16-bit" if self.idt_output_bit_depth == "16" else "TIFF 32-bit float"
+
+    @staticmethod
+    def _idt_output_suffix_for(output_format):
+        fmt = str(output_format or "exr").strip().lower()
+        return ".tiff" if fmt == "tiff" else ".exr"
+
+    @staticmethod
+    def _idt_output_label_for(output_format, output_bit_depth):
+        fmt = str(output_format or "exr").strip().lower()
+        depth = str(output_bit_depth or "16").strip()
+        if fmt == "tiff":
+            return "TIFF 16-bit" if depth == "16" else "TIFF 32-bit float"
+        return "EXR 16-bit half" if depth == "16" else "EXR 32-bit float"
 
     @staticmethod
     def _normalize_step1_render_format(value):
@@ -331,6 +473,10 @@ class WorkerThread(QThread):
     @staticmethod
     def _is_theta_z1_camera_model(model):
         return WorkerThread._normalize_camera_model(model) in {"RICOH THETA Z1", "THETA Z1"}
+
+    @staticmethod
+    def _is_xe5_camera_model(model):
+        return WorkerThread._normalize_camera_model(model) in {"X-E5", "FUJIFILM X-E5"}
 
     @staticmethod
     def _is_step1_tiff_dir_name(name):
@@ -757,14 +903,15 @@ class WorkerThread(QThread):
     def _get_step1_export_dir(self, export_dir):
         return Path(export_dir) / "step1_tiff"
 
-    def _get_step2_export_dir(self, export_dir, idt_tool=None):
+    def _get_step2_export_dir(self, export_dir, idt_tool=None, output_format=None):
         suffix = self._get_step2_export_suffix(idt_tool)
-        format_prefix = "tiff" if self.idt_output_format == "tiff" else "exr"
+        fmt = str(output_format or self.idt_output_format or "exr").strip().lower()
+        format_prefix = "tiff" if fmt == "tiff" else "exr"
         return Path(export_dir) / f"step2_{format_prefix}_{suffix}"
 
-    def _prepare_step2_export_dir(self, export_dir, idt_tool=None):
+    def _prepare_step2_export_dir(self, export_dir, idt_tool=None, output_format=None):
         """Create a new Step2 directory for this run to avoid overwriting prior outputs."""
-        base_dir = self._get_step2_export_dir(export_dir, idt_tool)
+        base_dir = self._get_step2_export_dir(export_dir, idt_tool, output_format=output_format)
         if not base_dir.exists():
             base_dir.mkdir(parents=True, exist_ok=False)
             return base_dir
@@ -777,18 +924,19 @@ class WorkerThread(QThread):
                 return candidate
             idx += 1
 
-    def _find_latest_step2_export_dir(self, export_dir, idt_tool=None):
+    def _find_latest_step2_export_dir(self, export_dir, idt_tool=None, output_format=None):
         """Find the newest matching Step2 directory for current output format."""
         export_root = self._normalize_export_root(export_dir)
         export_root = Path(export_root)
         if not export_root.is_dir():
             return None
 
-        format_prefix = "tiff" if self.idt_output_format == "tiff" else "exr"
+        fmt = str(output_format or self.idt_output_format or "exr").strip().lower()
+        format_prefix = "tiff" if fmt == "tiff" else "exr"
         required_prefix = f"step2_{format_prefix}_"
         exact_name = None
         if idt_tool:
-            exact_name = self._get_step2_export_dir(export_root, idt_tool).name
+            exact_name = self._get_step2_export_dir(export_root, idt_tool, output_format=fmt).name
 
         candidates = []
         for child in export_root.iterdir():
@@ -999,6 +1147,225 @@ class WorkerThread(QThread):
         self._cleanup_chart_ptgui_side_outputs(export_dir)
         return target_exr
 
+    @staticmethod
+    def _step3_batch_dir_from_exr(exr_path):
+        path = Path(exr_path)
+        current = path.parent
+        while True:
+            name = current.name.lower()
+            if name.startswith("k_createhdri_exported"):
+                return current.parent
+            if current.parent == current:
+                return path.parent
+            current = current.parent
+
+    @staticmethod
+    def _parts_after_hdr(path_value):
+        path = Path(path_value)
+        parts = list(path.parts)
+        lower_parts = [str(p).lower() for p in parts]
+        if "hdr" in lower_parts:
+            idx = lower_parts.index("hdr")
+            trimmed = parts[idx + 1:]
+            if trimmed:
+                return trimmed
+        return parts
+
+    @staticmethod
+    def _normalize_pair_part(part_text):
+        text = str(part_text)
+        lower = text.lower()
+        if lower.endswith("_bracket_sun"):
+            return text[:-4]
+        if lower.endswith("_sun"):
+            return text[:-4]
+        return text
+
+    @staticmethod
+    def _classify_bracket_pair_role(path_value):
+        parts = [str(p).lower() for p in Path(path_value).parts]
+        if any(part.endswith("_bracket_sun") for part in parts):
+            return "sun"
+        if any(part.endswith("_bracket") and not part.endswith("_bracket_sun") for part in parts):
+            return "normal"
+        return None
+
+    def _build_auto_pair_key(self, exr_path):
+        batch_dir = self._step3_batch_dir_from_exr(exr_path)
+        rel_parts = self._parts_after_hdr(batch_dir)
+        normalized_parts = [self._normalize_pair_part(p) for p in rel_parts]
+        key = "/".join(normalized_parts).strip("/")
+        return key or str(batch_dir)
+
+    def _find_latest_step3_exr_candidates(self, step3_dirs=None):
+        candidates = []
+        if step3_dirs is None:
+            scan_dirs = sorted(self.dng_dir.rglob("step3_ptgui*"), key=lambda p: str(p))
+        else:
+            seen = set()
+            scan_dirs = []
+            for p in step3_dirs:
+                path_obj = Path(p)
+                key = str(path_obj)
+                if key in seen:
+                    continue
+                seen.add(key)
+                scan_dirs.append(path_obj)
+            scan_dirs.sort(key=lambda p: str(p))
+
+        for step3_dir in scan_dirs:
+            if not step3_dir.is_dir():
+                continue
+            exr_files = sorted(
+                [p for p in step3_dir.iterdir() if p.is_file() and p.suffix.lower() == ".exr"],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if exr_files:
+                candidates.append(exr_files[0])
+        return candidates
+
+    def _run_auto_chj2_final_composite(self, step3_dirs=None):
+        nuke_exe = self._resolve_stitch_nuke_exe()
+        if not nuke_exe:
+            return False, "Step 4(auto) failed: Nuke 実行ファイルが見つかりません。", None
+        if not self.config.final_hdri_nuke_script.is_file():
+            return False, f"Step 4(auto) failed: script not found: {self.config.final_hdri_nuke_script}", None
+        if not self.final_template_path or not self.final_template_path.is_file():
+            return False, f"Step 4(auto) failed: template not found: {self.final_template_path}", None
+
+        self.progress_update.emit("\nStep 4/4: CHJ2 auto final composite 開始")
+        self.progress_update.emit(f"  Step4 Nuke executable: {nuke_exe}")
+        self.progress_update.emit(f"  Step4 template: {self.final_template_path}")
+        if step3_dirs is not None:
+            self.progress_update.emit("  Step4 auto source: この実行で生成した Step3 出力のみを対象にします")
+        exr_candidates = self._find_latest_step3_exr_candidates(step3_dirs=step3_dirs)
+        if not exr_candidates:
+            if step3_dirs is not None:
+                return False, "Step 4(auto) failed: この実行で生成した step3_ptgui の EXR が見つかりません。", None
+            return False, "Step 4(auto) failed: step3_ptgui の EXR が見つかりません。", None
+
+        pairs = {}
+        ignored_non_bracket = 0
+        for exr_path in exr_candidates:
+            batch_dir = self._step3_batch_dir_from_exr(exr_path)
+            role = self._classify_bracket_pair_role(batch_dir) or self._classify_bracket_pair_role(exr_path)
+            if role not in ("normal", "sun"):
+                ignored_non_bracket += 1
+                continue
+            key = self._build_auto_pair_key(exr_path)
+            slot = pairs.setdefault(key, {"normal": None, "sun": None})
+            prev = slot.get(role)
+            if (not prev) or exr_path.stat().st_mtime >= prev.stat().st_mtime:
+                slot[role] = exr_path
+
+        if not pairs:
+            report_dir = derive_step4_output_dir_from_normal_exr(exr_candidates[0]) if exr_candidates else None
+            if not report_dir:
+                report_dir = self.dng_dir
+            report_dir = Path(report_dir)
+            report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+            write_simple_xlsx(
+                report_path,
+                headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
+                rows=[[
+                    "",
+                    "",
+                    "",
+                    str(report_dir),
+                    "NO_PAIR",
+                    "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
+                ]],
+            )
+            self.progress_update.emit(f"  Auto composite report: {report_path}")
+            return False, "Step 4(auto) failed: _bracket / _bracket_sun の Step3 EXR ペアが見つかりません。", report_path
+
+        if ignored_non_bracket > 0:
+            self.progress_update.emit(
+                f"  auto pair: non-bracket Step3 EXR を {ignored_non_bracket} 件スキップしました"
+            )
+
+        report_rows = []
+        composed_count = 0
+        skipped_count = 0
+        failed_count = 0
+        report_dir = None
+
+        for key in sorted(pairs.keys()):
+            normal_exr = pairs[key].get("normal")
+            sun_exr = pairs[key].get("sun")
+            if not normal_exr or not sun_exr:
+                skipped_count += 1
+                report_rows.append([
+                    key,
+                    str(normal_exr or ""),
+                    str(sun_exr or ""),
+                    "",
+                    "SKIPPED",
+                    "normal/sun のペアが同時に存在しないため未実行",
+                ])
+                continue
+
+            output_dir = derive_step4_output_dir_from_normal_exr(normal_exr)
+            if not output_dir:
+                output_dir = normal_exr.parent
+            output_dir = Path(output_dir)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            report_dir = report_dir or output_dir
+
+            self.progress_update.emit(f"  auto pair: {key}")
+            ok, detail = self._run_final_hdri_composite(
+                nuke_exe,
+                normal_exr,
+                sun_exr,
+                self.final_template_path,
+                output_dir,
+            )
+            if ok:
+                composed_count += 1
+                report_rows.append([
+                    key,
+                    str(normal_exr),
+                    str(sun_exr),
+                    str(output_dir),
+                    "COMPOSED",
+                    "",
+                ])
+            else:
+                failed_count += 1
+                report_rows.append([
+                    key,
+                    str(normal_exr),
+                    str(sun_exr),
+                    str(output_dir),
+                    "FAILED",
+                    detail,
+                ])
+
+        if not report_dir:
+            report_dir = derive_step4_output_dir_from_normal_exr(self.dng_dir) or self.dng_dir
+        report_dir = Path(report_dir)
+        report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+        write_simple_xlsx(
+            report_path,
+            headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
+            rows=report_rows,
+        )
+        self.progress_update.emit(f"  Auto composite report: {report_path}")
+
+        if failed_count > 0:
+            msg = (
+                f"Step 4(auto) completed with failures: composed={composed_count}, "
+                f"skipped={skipped_count}, failed={failed_count}"
+            )
+            return False, msg, report_path
+
+        msg = (
+            f"Step 4(auto) completed: composed={composed_count}, "
+            f"skipped={skipped_count}, failed={failed_count}"
+        )
+        return True, msg, report_path
+
     def run(self):
         """Execute the HDRI creation process."""
         try:
@@ -1006,7 +1373,7 @@ class WorkerThread(QThread):
             import time
             time.sleep(0.1)
 
-            if self.run_step4:
+            if self.run_step4 and (not self.auto_step4_chj2):
                 nuke_exe = self._resolve_stitch_nuke_exe()
                 if not nuke_exe:
                     self.safe_emit(self.finished, False, "Step 4 failed: Nuke 実行ファイルが見つかりません。")
@@ -1078,6 +1445,8 @@ class WorkerThread(QThread):
             processed_dirs = {}
             raw_items = []
             step2_run_export_dirs = {}
+            step2_outputs_by_source = {}
+            current_step3_export_dirs = set()
             direct_step3_exrs = {}
             direct_step3_acescg_tiffs = {}
             direct_step2_tiffs = {}
@@ -1270,6 +1639,10 @@ class WorkerThread(QThread):
                 tool_label = tool_label_map.get(idt_tool, idt_tool)
                 self.progress_update.emit(f"\nStep 2/3: IDT 適用 ({tool_label})")
                 self.progress_update.emit(f"  出力設定: {self._idt_output_label()}")
+                if self.auto_step4_chj2:
+                    self.progress_update.emit(
+                        "  CHJ2 full auto: *_sun は IDT 出力を TIFF 32-bit float に自動上書きします"
+                    )
 
                 model_to_ocio = {
                     "X-E5": "Fujifilm X-E5",
@@ -1289,15 +1662,30 @@ class WorkerThread(QThread):
                         self.finished.emit(False, f"Step 2 failed: 未対応カメラモデルのためIDTを適用できません: '{model}' ({source_path.name})")
                         return
                     else:
+                        output_format = self.idt_output_format
+                        output_bit_depth = self.idt_output_bit_depth
+                        force_sun_tiff32 = self.auto_step4_chj2 and self._is_sun_footage_path(source_path)
+                        if force_sun_tiff32:
+                            output_format = "tiff"
+                            output_bit_depth = "32"
+                        output_suffix = self._idt_output_suffix_for(output_format)
+                        output_label = self._idt_output_label_for(output_format, output_bit_depth)
                         export_root = self._normalize_export_root(export_dir)
-                        step2_export_dir = step2_run_export_dirs.get(export_root)
+                        step2_key = (export_root, output_format)
+                        step2_export_dir = step2_run_export_dirs.get(step2_key)
                         if step2_export_dir is None:
-                            step2_export_dir = self._prepare_step2_export_dir(export_root, idt_tool)
-                            step2_run_export_dirs[export_root] = step2_export_dir
-                        acescg_output = step2_export_dir / f"{source_path.stem}_ACEScg{self._idt_output_suffix()}"
+                            step2_export_dir = self._prepare_step2_export_dir(
+                                export_root,
+                                idt_tool,
+                                output_format=output_format,
+                            )
+                            step2_run_export_dirs[step2_key] = step2_export_dir
+                        acescg_output = step2_export_dir / f"{source_path.stem}_ACEScg{output_suffix}"
                         self.progress_update.emit(
-                            f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({self._idt_output_label()})"
+                            f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({output_label})"
                         )
+                        if force_sun_tiff32:
+                            self.progress_update.emit("  出力上書き理由: CHJ2 full auto + sun footage")
 
                         if acescg_output.exists():
                             acescg_output.unlink()
@@ -1310,16 +1698,16 @@ class WorkerThread(QThread):
                                 self.ocio_working_space,
                                 self.ocio_output_space,
                                 "--format",
-                                self.idt_output_format,
+                                output_format,
                                 "--bit-depth",
-                                self.idt_output_bit_depth,
+                                output_bit_depth,
                                 str(tiff_path),
                                 ocio_in,
                                 str(acescg_output),
                             ]
                             ok = run_command(
                                 nuke_cmd,
-                                f"Nuke(IDT→{self.ocio_output_space} {self._idt_output_label()})",
+                                f"Nuke(IDT→{self.ocio_output_space} {output_label})",
                                 capture_output=True,
                                 isolate_qt=True,
                                 should_abort=self.is_aborted,
@@ -1345,6 +1733,7 @@ class WorkerThread(QThread):
                             f"  EXIF コピー: {Path(exif_source).name} → {acescg_output.name}"
                         )
                         run_exiftool(self.config, str(exif_source), str(acescg_output))
+                        step2_outputs_by_source[Path(source_path)] = acescg_output
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
             elif self.run_step2:
@@ -1377,6 +1766,20 @@ class WorkerThread(QThread):
                 step3_run_export_dirs = {}
                 step3_export_is_sun = {}
                 chart_relocated_outputs = []
+                chj2_skipped_non_xe5 = 0
+
+                def _accept_chj2_xe5_only(camera_model, file_label):
+                    nonlocal chj2_skipped_non_xe5
+                    if not self.chj2_mode:
+                        return True
+                    if self._is_xe5_camera_model(camera_model):
+                        return True
+                    chj2_skipped_non_xe5 += 1
+                    cam_text = str(camera_model or "UNKNOWN")
+                    self.progress_update.emit(
+                        f"  CHJ2 skip stitch (non X-E5): {file_label} [camera={cam_text}]"
+                    )
+                    return False
 
                 def _resolve_ptgui_export_dir(source_export_dir):
                     export_root = Path(self._normalize_export_root(source_export_dir))
@@ -1400,37 +1803,69 @@ class WorkerThread(QThread):
                     return ptgui_export_dir
 
                 if self.idt_mode:
-                    step2_suffix = self._idt_output_suffix()
-                    step2_label = "EXR" if step2_suffix == ".exr" else "TIFF"
                     for raw_path, _tiff_path, export_dir in raw_items:
-                        export_root = self._normalize_export_root(export_dir)
-                        step2_export_dir = step2_run_export_dirs.get(export_root)
-                        if step2_export_dir is None:
-                            step2_export_dir = self._find_latest_step2_export_dir(export_root, idt_tool)
-                        if step2_export_dir is None:
-                            step2_export_dir = self._get_step2_export_dir(export_root, idt_tool)
-                        acescg_image = step2_export_dir / f"{raw_path.stem}_ACEScg{step2_suffix}"
-                        if not acescg_image.exists():
-                            self.finished.emit(False, f"Step 3 failed: ACEScg {step2_label} が見つかりません: {acescg_image}")
-                            return
+                        cam_model = self._detect_camera_model(raw_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(raw_path).name):
+                            continue
+                        acescg_image = step2_outputs_by_source.get(Path(raw_path))
+                        if not acescg_image:
+                            export_root = self._normalize_export_root(export_dir)
+                            candidates = []
+                            for fmt in ("exr", "tiff"):
+                                step2_export_dir = step2_run_export_dirs.get((export_root, fmt))
+                                if step2_export_dir is None:
+                                    step2_export_dir = self._find_latest_step2_export_dir(
+                                        export_root,
+                                        idt_tool,
+                                        output_format=fmt,
+                                    )
+                                if step2_export_dir is None:
+                                    step2_export_dir = self._get_step2_export_dir(
+                                        export_root,
+                                        idt_tool,
+                                        output_format=fmt,
+                                    )
+                                candidate = step2_export_dir / f"{raw_path.stem}_ACEScg{self._idt_output_suffix_for(fmt)}"
+                                if candidate.exists():
+                                    candidates.append(candidate)
+                            if not candidates:
+                                expected_exr = self._get_step2_export_dir(
+                                    export_root,
+                                    idt_tool,
+                                    output_format="exr",
+                                ) / f"{raw_path.stem}_ACEScg.exr"
+                                expected_tiff = self._get_step2_export_dir(
+                                    export_root,
+                                    idt_tool,
+                                    output_format="tiff",
+                                ) / f"{raw_path.stem}_ACEScg.tiff"
+                                self.finished.emit(
+                                    False,
+                                    "Step 3 failed: ACEScg出力が見つかりません: "
+                                    f"{expected_exr} または {expected_tiff}",
+                                )
+                                return
+                            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                            acescg_image = candidates[0]
                         ptgui_export_dir = _resolve_ptgui_export_dir(acescg_image.parent)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(acescg_image)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[acescg_image.name] = source_meta
-                        cam_model = self._detect_camera_model(raw_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
                 step1_ptgui_inputs = 0
                 if not self.idt_mode:
                     for raw_path, tiff_path, export_dir in raw_items:
+                        cam_model = self._detect_camera_model(raw_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(raw_path).name):
+                            continue
                         tiff_path = Path(tiff_path)
                         if not tiff_path.is_file():
                             continue
                         ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(tiff_path)
-                        cam_model = self._detect_camera_model(raw_path)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[tiff_path.name] = source_meta
@@ -1447,15 +1882,19 @@ class WorkerThread(QThread):
                     keep_files = list(files)
                     if not keep_files:
                         continue
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
                     for exr_path in keep_files:
                         source_path = self._find_exposure_source_for_exr(exr_path)
+                        cam_model = self._detect_camera_model(source_path) if source_path else None
+                        if not cam_model:
+                            cam_model = self._detect_camera_model(exr_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(exr_path).name):
+                            continue
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).append(exr_path)
                         if not source_path:
                             continue
                         source_meta = self._get_source_exposure_metadata(source_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(exr_path).name] = source_meta
-                        cam_model = self._detect_camera_model(source_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_acescg_tiffs.items():
@@ -1463,12 +1902,14 @@ class WorkerThread(QThread):
                     keep_files = list(files)
                     if not keep_files:
                         continue
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
                     for tiff_path in keep_files:
+                        cam_model = self._detect_camera_model(tiff_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(tiff_path).name):
+                            continue
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).append(tiff_path)
                         source_meta = self._get_source_exposure_metadata(tiff_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
-                        cam_model = self._detect_camera_model(tiff_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_rec2020_tiffs.items():
@@ -1476,6 +1917,8 @@ class WorkerThread(QThread):
                     theta_inputs = []
                     for tiff_path in files:
                         cam_model = self._detect_camera_model(tiff_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(tiff_path).name):
+                            continue
                         if not self._is_theta_z1_camera_model(cam_model):
                             self.progress_update.emit(f"  skip(non-theta rec2020): {Path(tiff_path).name}")
                             continue
@@ -1492,7 +1935,6 @@ class WorkerThread(QThread):
                     keep_files = list(files)
                     if not keep_files:
                         continue
-                    ptgui_inputs.setdefault(ptgui_export_dir, []).extend(keep_files)
                     for image_path in keep_files:
                         meta_source_path = image_path
                         if Path(image_path).suffix.lower() == ".exr":
@@ -1508,112 +1950,123 @@ class WorkerThread(QThread):
                         cam_model = self._detect_camera_model(meta_source_path)
                         if not cam_model:
                             cam_model = self._detect_camera_model(image_path)
+                        if not _accept_chj2_xe5_only(cam_model, Path(image_path).name):
+                            continue
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).append(image_path)
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
                 if not ptgui_inputs:
-                    self.finished.emit(
-                        False,
-                        "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
-                        "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff* の画像を用意してください。"
-                    )
-                    return
-
-                for export_dir, inputs in ptgui_inputs.items():
-                    self._check_abort()
-                    inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
-                    self.progress_update.emit(f"PTGui: {export_dir}")
-                    self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
-                    metadata_for_export = ptgui_image_metadata.get(export_dir, {})
-                    if not metadata_for_export:
+                    if self.chj2_mode and chj2_skipped_non_xe5 > 0:
+                        self.progress_update.emit(
+                            f"  CHJ2: 非X-E5入力のみのため PTGui スティッチをスキップ ({chj2_skipped_non_xe5} files)"
+                        )
+                        stitch_output_label = "PTGui スティッチ（CHJ2: 非X-E5入力のためスキップ）"
+                    else:
                         self.finished.emit(
                             False,
-                            f"Step 3 failed: PTGui 用メタデータを注入できないため中止しました ({export_dir})",
+                            "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
+                            "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff* の画像を用意してください。"
                         )
                         return
-                    self.progress_update.emit(
-                        f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
-                    )
-                    for p in inputs_sorted:
-                        self.progress_update.emit(f"    - {p}")
-                    camera_models = ptgui_camera_models.get(export_dir, set())
-                    model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
-                    theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
-                    export_is_sun = step3_export_is_sun.get(export_dir, self.sun_merge_mode)
-                    export_is_chart = self._is_chart_footage_path(export_dir)
-                    template_path = None
-                    if self.ptgui_template_override_path:
-                        if not self.ptgui_template_override_path.is_file():
+
+                if ptgui_inputs:
+                    for export_dir, inputs in ptgui_inputs.items():
+                        self._check_abort()
+                        current_step3_export_dirs.add(Path(export_dir))
+                        inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
+                        self.progress_update.emit(f"PTGui: {export_dir}")
+                        self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
+                        metadata_for_export = ptgui_image_metadata.get(export_dir, {})
+                        if not metadata_for_export:
                             self.finished.emit(
                                 False,
-                                f"Step 3 failed: PTGuiテンプレート override が見つかりません: {self.ptgui_template_override_path}"
+                                f"Step 3 failed: PTGui 用メタデータを注入できないため中止しました ({export_dir})",
                             )
                             return
-                        template_path = self.ptgui_template_override_path
-                        self.progress_update.emit(f"  PTGuiテンプレート override 使用: {template_path}")
-                    elif theta_detected:
-                        expected_template_obj = self.ptgui_theta_template_path
-                        expected_template = str(expected_template_obj) if expected_template_obj else "(not set)"
-                        template_path = self._resolve_ptgui_template_for_model(
-                            "RICOH THETA Z1",
-                            sun_merge_mode=False,
-                        )
                         self.progress_update.emit(
-                            f"  PTGuiテンプレート候補(THETA): {expected_template}"
+                            f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
                         )
-                    elif export_is_sun or export_is_chart:
-                        expected_template_obj = self.ptgui_sun_template_path
-                        expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
-                        template_path = self._resolve_ptgui_template_for_model(
-                            "X-E5",
-                            sun_merge_mode=True,
-                        )
-                        self.progress_update.emit(
-                            f"  PTGuiテンプレート候補({'chart' if export_is_chart else 'sun'}): {expected_template}"
-                        )
-                    else:
-                        expected_template_obj = self.ptgui_template_path
-                        expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
-                        if (not model_norms) or model_norms == {"X-E5"}:
+                        for p in inputs_sorted:
+                            self.progress_update.emit(f"    - {p}")
+                        camera_models = ptgui_camera_models.get(export_dir, set())
+                        model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
+                        theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
+                        export_is_sun = step3_export_is_sun.get(export_dir, self.sun_merge_mode)
+                        export_is_chart = self._is_chart_footage_path(export_dir)
+                        template_path = None
+                        if self.ptgui_template_override_path:
+                            if not self.ptgui_template_override_path.is_file():
+                                self.finished.emit(
+                                    False,
+                                    f"Step 3 failed: PTGuiテンプレート override が見つかりません: {self.ptgui_template_override_path}"
+                                )
+                                return
+                            template_path = self.ptgui_template_override_path
+                            self.progress_update.emit(f"  PTGuiテンプレート override 使用: {template_path}")
+                        elif theta_detected:
+                            expected_template_obj = self.ptgui_theta_template_path
+                            expected_template = str(expected_template_obj) if expected_template_obj else "(not set)"
                             template_path = self._resolve_ptgui_template_for_model(
-                                "X-E5",
+                                "RICOH THETA Z1",
                                 sun_merge_mode=False,
                             )
-                            self.progress_update.emit(f"  PTGuiテンプレート候補: {expected_template}")
-                        else:
                             self.progress_update.emit(
-                                "  PTGuiテンプレート候補: なし（X-E5以外のカメラ）"
+                                f"  PTGuiテンプレート候補(THETA): {expected_template}"
                             )
-                    if template_path:
-                        self.progress_update.emit(f"  PTGuiテンプレート使用: {template_path}")
-                    else:
-                        self.progress_update.emit("  PTGuiテンプレート使用: なし（createproject）")
-                    if not template_path and (not self._template_warning_shown):
-                        self.warning_popup.emit(
-                            "PTGuiテンプレートが見つかりません。結果が正しくない可能性があります。"
-                            " createproject で続行します。"
-                        )
-                        self._template_warning_shown = True
+                        elif export_is_sun or export_is_chart:
+                            expected_template_obj = self.ptgui_sun_template_path
+                            expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
+                            template_path = self._resolve_ptgui_template_for_model(
+                                "X-E5",
+                                sun_merge_mode=True,
+                            )
+                            self.progress_update.emit(
+                                f"  PTGuiテンプレート候補({'chart' if export_is_chart else 'sun'}): {expected_template}"
+                            )
+                        else:
+                            expected_template_obj = self.ptgui_template_path
+                            expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
+                            if (not model_norms) or model_norms == {"X-E5"}:
+                                template_path = self._resolve_ptgui_template_for_model(
+                                    "X-E5",
+                                    sun_merge_mode=False,
+                                )
+                                self.progress_update.emit(f"  PTGuiテンプレート候補: {expected_template}")
+                            else:
+                                self.progress_update.emit(
+                                    "  PTGuiテンプレート候補: なし（X-E5以外のカメラ）"
+                                )
+                        if template_path:
+                            self.progress_update.emit(f"  PTGuiテンプレート使用: {template_path}")
+                        else:
+                            self.progress_update.emit("  PTGuiテンプレート使用: なし（createproject）")
+                        if not template_path and (not self._template_warning_shown):
+                            self.warning_popup.emit(
+                                "PTGuiテンプレートが見つかりません。結果が正しくない可能性があります。"
+                                " createproject で続行します。"
+                            )
+                            self._template_warning_shown = True
 
-                    pre_existing_exr_names = {p.name for p in Path(export_dir).glob("*.exr")}
-                    ptgui_output_ext = "exr" if export_is_chart else (
-                        "tiff" if (self.idt_mode and self.idt_output_format == "tiff") else "exr"
-                    )
-                    if not run_ptgui_stitch(
-                        self.config,
-                        export_dir,
-                        inputs_sorted,
-                        output_ext=ptgui_output_ext,
-                        project_template=template_path,
-                        should_abort=self.is_aborted,
-                        image_metadata_by_filename=metadata_for_export,
-                        prevent_overwrite=allow_direct_step3,
-                    ):
-                        if self.is_aborted():
-                            raise InterruptedError("Cancelled by user")
-                        self.finished.emit(False, f"PTGui stitch failed: {export_dir}")
-                        return
-                    if export_is_chart:
+                        pre_existing_exr_names = {p.name for p in Path(export_dir).glob("*.exr")}
+                        ptgui_output_ext = "exr" if export_is_chart else (
+                            "tiff" if (self.idt_mode and self.idt_output_format == "tiff") else "exr"
+                        )
+                        if not run_ptgui_stitch(
+                            self.config,
+                            export_dir,
+                            inputs_sorted,
+                            output_ext=ptgui_output_ext,
+                            project_template=template_path,
+                            should_abort=self.is_aborted,
+                            image_metadata_by_filename=metadata_for_export,
+                            prevent_overwrite=allow_direct_step3,
+                        ):
+                            if self.is_aborted():
+                                raise InterruptedError("Cancelled by user")
+                            self.finished.emit(False, f"PTGui stitch failed: {export_dir}")
+                            return
+                    if export_is_chart and (not self.is_dev_session):
                         relocated_chart = self._relocate_chart_step3_exr(
                             export_dir,
                             inputs_sorted,
@@ -1628,12 +2081,21 @@ class WorkerThread(QThread):
                         chart_relocated_outputs.append(relocated_chart)
                         processed_dirs.setdefault(relocated_chart, relocated_chart.parent)
                     else:
+                        if export_is_chart and self.is_dev_session:
+                            self.progress_update.emit(
+                                "  DEV mode: chart 出力は step3 フォルダに保持（移動/cleanupなし）"
+                            )
                         processed_dirs.setdefault(export_dir, export_dir)
                 self.progress_update.emit("✓ PTGui スティッチ完了")
                 if chart_relocated_outputs:
                     stitch_output_label = "PTGui スティッチ（chart→K_SHOW/Hdris へ移動）"
                 else:
-                    stitch_output_label = "PTGui スティッチ"
+                    if self.is_dev_session and any(
+                        self._is_chart_footage_path(p) for p in ptgui_inputs.keys()
+                    ):
+                        stitch_output_label = "PTGui スティッチ（chart は DEV mode のため step3 に保持）"
+                    else:
+                        stitch_output_label = "PTGui スティッチ"
             elif self.run_step3 and self.stitch_engine == "nuke_merge":
                 self._check_abort()
                 self.progress_update.emit("\nStep 3/3: Nuke Merge 開始（THETA Z1 only）")
@@ -1694,6 +2156,17 @@ class WorkerThread(QThread):
                 self.progress_update.emit("✓ Nuke Merge 完了")
                 stitch_output_label = "Nuke Merge (THETA Z1 / Rec2020 TIFF)"
 
+            auto_report_path = None
+            if self.run_step4 and self.auto_step4_chj2:
+                step3_dirs_for_auto = sorted(current_step3_export_dirs, key=lambda p: str(p))
+                ok_auto, auto_msg, auto_report_path = self._run_auto_chj2_final_composite(
+                    step3_dirs=step3_dirs_for_auto
+                )
+                if not ok_auto:
+                    report_suffix = f"\nReport: {auto_report_path}" if auto_report_path else ""
+                    self.finished.emit(False, f"{auto_msg}{report_suffix}")
+                    return
+
             export_folders_str = []
             seen_export_paths = set()
             for p in processed_dirs.values():
@@ -1717,6 +2190,8 @@ class WorkerThread(QThread):
                     completed_steps.append("Step 3: Nuke Merge (THETA Z1)")
                 else:
                     completed_steps.append("Step 3: PTGui スティッチ")
+            if self.run_step4 and self.auto_step4_chj2:
+                completed_steps.append("Step 4: CHJ2 Auto Final Composite")
 
             output_lines = ["実行ステップ:"] + [f"  - {step}" for step in completed_steps]
             output_lines.append("出力:")
@@ -1728,9 +2203,16 @@ class WorkerThread(QThread):
                     if self.step1_nuke_render_enabled:
                         output_lines.append(f"  - Nuke render {self._step1_render_label()}")
             if self.run_step2 and self.idt_mode:
-                output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
+                if self.auto_step4_chj2:
+                    output_lines.append(
+                        f"  - ACEScg {self._idt_output_label()} (IDT適用済み, sun footage は TIFF 32-bit float)"
+                    )
+                else:
+                    output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
+            if auto_report_path:
+                output_lines.append(f"  - Auto composite report: {auto_report_path}")
             if step1_cleanup_count:
                 output_lines.append(f"  - Step1 TIFF cleanup ({step1_cleanup_count} files deleted)")
 
@@ -1769,6 +2251,7 @@ class MainWindow(QMainWindow):
         self.ptgui_theta_template_path = self._build_ptgui_theta_template_path()
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
+        self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self._auto_set_path_steps = False
         self._cached_merge_input_mode = None
         self.worker = None
@@ -1832,6 +2315,32 @@ class MainWindow(QMainWindow):
             return ""
         return os.path.join(k_show, "data/ocio/aces_1.2/config.ocio")
 
+    @staticmethod
+    def _resolve_show_preset_from_env():
+        """Resolve startup show preset from K_PRJ_CODE when available."""
+        prj_code = str(os.environ.get("K_PRJ_CODE", "") or "").strip()
+        if not prj_code:
+            return None
+        upper = prj_code.upper()
+        if "CHJ2" in upper:
+            return "chj2"
+        if "COMMON" in upper:
+            return "common"
+        if upper == "NONE":
+            return "none"
+        return None
+
+    def _apply_show_preset_from_env_if_available(self):
+        preset = self._resolve_show_preset_from_env()
+        if not preset:
+            return False
+        idx = self.show_preset_combo.findData(preset)
+        if idx < 0:
+            return False
+        if self.show_preset_combo.currentIndex() != idx:
+            self.show_preset_combo.setCurrentIndex(idx)
+        return True
+
     def init_ui(self):
         """Initialize the user interface."""
         window_title = "K_CreateHDRI"
@@ -1875,6 +2384,7 @@ class MainWindow(QMainWindow):
         self.show_preset_combo = QComboBox()
         self.show_preset_combo.addItem("None", "none")
         self.show_preset_combo.addItem("COMMON", "common")
+        self.show_preset_combo.addItem("CHJ2", "chj2")
         self.show_preset_combo.currentIndexChanged.connect(self.on_show_preset_changed)
         preset_layout.addWidget(self.show_preset_combo)
         preset_group.setLayout(preset_layout)
@@ -2009,10 +2519,13 @@ class MainWindow(QMainWindow):
         self.ptgui_template_override_input.textChanged.connect(self.refresh_output_preview_labels)
         self.ptgui_template_override_browse_btn = QPushButton("テンプレート参照…")
         self.ptgui_template_override_browse_btn.clicked.connect(self.browse_ptgui_template)
-        ptgui_template_layout = QHBoxLayout()
+        self.ptgui_template_override_row = QWidget()
+        ptgui_template_layout = QHBoxLayout(self.ptgui_template_override_row)
+        ptgui_template_layout.setContentsMargins(0, 0, 0, 0)
         ptgui_template_layout.addWidget(self.ptgui_template_override_input)
         ptgui_template_layout.addWidget(self.ptgui_template_override_browse_btn)
-        ptgui_layout.addLayout(ptgui_template_layout)
+        self.ptgui_template_override_row.setVisible(self.is_dev_session)
+        ptgui_layout.addWidget(self.ptgui_template_override_row)
         self.stitch_note_label = QLabel("")
         self.stitch_note_label.setWordWrap(True)
         ptgui_layout.addWidget(self.stitch_note_label)
@@ -2113,6 +2626,7 @@ class MainWindow(QMainWindow):
         self.step2_only_checkbox.setChecked(False)
         self.step3_only_checkbox.setChecked(False)
         self.step4_only_checkbox.setChecked(False)
+        self._apply_show_preset_from_env_if_available()
         self.on_stitch_engine_changed()
         self.update_step_sections_enabled()
         self.on_input_path_changed(self.dir_input.text())
@@ -2254,6 +2768,7 @@ class MainWindow(QMainWindow):
             self.step1_only_checkbox.setChecked(True)
             self.step2_only_checkbox.setChecked(False)
             self.step3_only_checkbox.setChecked(False)
+            self.step4_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
             self.stitch_engine_combo.setCurrentIndex(0)
             if self.nuke_combo.count() > 0:
@@ -2273,6 +2788,7 @@ class MainWindow(QMainWindow):
             self.step1_only_checkbox.setChecked(True)
             self.step2_only_checkbox.setChecked(False)
             self.step3_only_checkbox.setChecked(True)
+            self.step4_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
             self.stitch_engine_combo.setCurrentIndex(1)  # Nuke Merge
             self.ocioz_path = self.show_ocioz_path
@@ -2280,6 +2796,26 @@ class MainWindow(QMainWindow):
             self.ocio_display_label.setText(f"OCIO Config: {self.common_ocio_config_path or '(K_SHOW is not set)'}")
             if self.common_ocio_config_path:
                 os.environ["OCIO"] = self.common_ocio_config_path
+            self.refresh_output_preview_labels()
+            return
+
+        if preset == "chj2":
+            # CHJ2 streamlined workflow: Step1 -> Step2 -> Step3 -> Step4(auto)
+            self.step1_only_checkbox.setChecked(True)
+            self.step2_only_checkbox.setChecked(True)
+            self.step3_only_checkbox.setChecked(True)
+            self.step4_only_checkbox.setChecked(True)
+            self.workflow_combo.setCurrentIndex(0)  # LibRaw
+            ptgui_index = self.stitch_engine_combo.findData("ptgui")
+            if ptgui_index >= 0:
+                self.stitch_engine_combo.setCurrentIndex(ptgui_index)
+            self.ocioz_path = self.show_ocioz_path
+            self.nuke_merge_ocio_env_path = None
+            self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
+            if self.original_ocio_env is None:
+                os.environ.pop("OCIO", None)
+            else:
+                os.environ["OCIO"] = self.original_ocio_env
             self.refresh_output_preview_labels()
             return
 
@@ -2459,6 +2995,8 @@ class MainWindow(QMainWindow):
         idt_depth = self._normalized_bit_depth_value(self.idt_output_bit_depth_combo.currentData(), default="16")
         ocio_out_space = self._current_ocio_output_space()
         is_sun_merge = self._cached_merge_input_mode in ("sun", "chart")
+        step4_allowed = getattr(self.show_preset_combo, "currentData", lambda: None)() == "chj2"
+        step4_auto_mode = run_step4 and step4_allowed and (run_step1 or run_step2 or run_step3)
 
         selected_steps = []
         if run_step1:
@@ -2509,6 +3047,8 @@ class MainWindow(QMainWindow):
                 f"Step 2 [{self._display_step_state(run_step2)}]: {idt_label}, "
                 f"カラースペース: {ocio_out_space}"
             )
+            if step4_auto_mode:
+                step2_text += " [CHJ2 full auto: *_sun は TIFF 32-bit float に自動上書き]"
             if self.delete_step1_after_step2_checkbox.isChecked():
                 step2_text += " [Step2後にStep1データ削除]"
         elif run_step2 and darktable_selected:
@@ -2543,10 +3083,17 @@ class MainWindow(QMainWindow):
         self.preview_step3_label.setText(step3_text)
 
         if run_step4:
-            step4_text = (
-                f"Step 4 [{self._display_step_state(run_step4)}]: EXR 32-bit float (master + 4k + 2k + 1k), "
-                "カラースペース/処理: Nukeテンプレート準拠"
-            )
+            if step4_auto_mode:
+                step4_text = (
+                    f"Step 4 [{self._display_step_state(run_step4)}]: CHJ2 自動最終合成 "
+                    "(Step3 の *_bracket / *_bracket_sun を自動ペア化), "
+                    "出力: EXR 32-bit float (master + 4k + 2k + 1k) + Excel report"
+                )
+            else:
+                step4_text = (
+                    f"Step 4 [{self._display_step_state(run_step4)}]: EXR 32-bit float "
+                    "(master + 4k + 2k + 1k), カラースペース/処理: Nukeテンプレート準拠"
+                )
         else:
             step4_text = f"Step 4 [{self._display_step_state(run_step4)}]: 実行しません"
         self.preview_step4_label.setText(step4_text)
@@ -2621,6 +3168,11 @@ class MainWindow(QMainWindow):
     def update_step_sections_enabled(self):
         run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         darktable_selected = self.workflow_combo.currentData() == "darktable"
+        step4_allowed = self.show_preset_combo.currentData() == "chj2"
+        self.step4_only_checkbox.setEnabled(step4_allowed)
+        if (not step4_allowed) and self.step4_only_checkbox.isChecked():
+            self.step4_only_checkbox.setChecked(False)
+            run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         self.workflow_combo.setEnabled(run_step1)
         self.step1_nuke_render_checkbox.setEnabled(run_step1)
         step1_nuke_opts_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
@@ -2644,15 +3196,27 @@ class MainWindow(QMainWindow):
         ptgui_selected = self.stitch_engine_combo.currentData() == "ptgui"
         self.ptgui_template_override_input.setEnabled(run_step3 and ptgui_selected)
         self.ptgui_template_override_browse_btn.setEnabled(run_step3 and ptgui_selected)
-        self.final_template_input.setEnabled(run_step4)
-        self.final_template_browse_btn.setEnabled(run_step4)
-        self.final_normal_exr_input.setEnabled(run_step4)
-        self.final_normal_exr_browse_btn.setEnabled(run_step4)
-        self.final_sun_exr_input.setEnabled(run_step4)
-        self.final_sun_exr_browse_btn.setEnabled(run_step4)
-        self.final_output_dir_input.setEnabled(run_step4)
-        self.final_output_dir_browse_btn.setEnabled(run_step4)
-        self.final_note_label.setEnabled(run_step4)
+        step4_controls_enabled = run_step4 and step4_allowed
+        step4_auto_mode = step4_controls_enabled and (run_step1 or run_step2 or run_step3)
+        step4_manual_mode = step4_controls_enabled and (not step4_auto_mode)
+        self.final_template_input.setEnabled(step4_controls_enabled)
+        self.final_template_browse_btn.setEnabled(step4_controls_enabled)
+        self.final_normal_exr_input.setEnabled(step4_manual_mode)
+        self.final_normal_exr_browse_btn.setEnabled(step4_manual_mode)
+        self.final_sun_exr_input.setEnabled(step4_manual_mode)
+        self.final_sun_exr_browse_btn.setEnabled(step4_manual_mode)
+        self.final_output_dir_input.setEnabled(step4_manual_mode)
+        self.final_output_dir_browse_btn.setEnabled(step4_manual_mode)
+        if step4_auto_mode:
+            self.final_note_label.setText(
+                "※ CHJ2 自動最終合成: Step3 の *_bracket / *_bracket_sun を自動ペア化して "
+                "master/4k/2k/1k EXR を出力し、Excel レポートを保存します。"
+            )
+        else:
+            self.final_note_label.setText(
+                "※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。"
+            )
+        self.final_note_label.setEnabled(step4_controls_enabled)
         self.preview_content_widget.setVisible(self.preview_section_toggle.isChecked())
         self.refresh_output_preview_labels()
 
@@ -2815,6 +3379,9 @@ class MainWindow(QMainWindow):
 
         workflow = self.workflow_combo.currentData()
         run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
+        step4_allowed = self.show_preset_combo.currentData() == "chj2"
+        chj2_mode = step4_allowed
+        auto_step4_chj2 = run_step4 and step4_allowed and (run_step1 or run_step2 or run_step3)
         step1_nuke_render_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
         step1_nuke_render_format = str(self.step1_nuke_format_combo.currentData() or "tiff").strip().lower()
         step1_nuke_render_bit_depth = str(self.step1_nuke_bit_depth_combo.currentData() or "32").strip()
@@ -2853,6 +3420,14 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if run_step4 and not step4_allowed:
+            QMessageBox.warning(
+                self,
+                "Step 4 実行条件",
+                "Step 4 は CHJ2 show preset 選択時のみ有効です。",
+            )
+            return
+
         # Darktable and IDT cannot coexist.
         if workflow == "darktable" and run_step2:
             run_step2 = False
@@ -2865,6 +3440,7 @@ class MainWindow(QMainWindow):
                     "Darktable では IDT は無効です。少なくとも1つのステップを ON にしてください。",
                 )
                 return
+            auto_step4_chj2 = run_step4 and step4_allowed and (run_step1 or run_step2 or run_step3)
 
         idt_backend_pref = None
         idt_nuke_exe = None
@@ -2986,28 +3562,26 @@ class MainWindow(QMainWindow):
                     )
                     return
 
-        if run_step4 and (not self.final_sun_exr_input.text().strip()):
+        if run_step4 and (not auto_step4_chj2) and (not self.final_sun_exr_input.text().strip()):
             self._auto_fill_final_sun_exr_from_normal()
         final_template_path = self.final_template_input.text().strip() or None
         final_normal_exr = self.final_normal_exr_input.text().strip() or None
         final_sun_exr = self.final_sun_exr_input.text().strip() or None
         final_output_dir = self.final_output_dir_input.text().strip() or None
         if run_step4:
-            if run_step1 or run_step2 or run_step3:
-                QMessageBox.warning(self, "Step 4 実行条件", "Step 4 は単独実行のみ対応です。Step1-3 を OFF にしてください。")
-                return
             if not self.config.final_hdri_nuke_script.is_file():
                 QMessageBox.warning(self, "Final comp script未検出", f"script が見つかりません:\n{self.config.final_hdri_nuke_script}")
                 return
             if not final_template_path or not Path(final_template_path).is_file():
                 QMessageBox.warning(self, "テンプレート未検出", f"Nukeテンプレートが見つかりません:\n{final_template_path}")
                 return
-            if not final_normal_exr or not Path(final_normal_exr).is_file():
-                QMessageBox.warning(self, "通常EXR未検出", f"通常 panorama EXR が見つかりません:\n{final_normal_exr}")
-                return
-            if not final_sun_exr or not Path(final_sun_exr).is_file():
-                QMessageBox.warning(self, "Sun EXR未検出", f"sun panorama EXR が見つかりません:\n{final_sun_exr}")
-                return
+            if not auto_step4_chj2:
+                if not final_normal_exr or not Path(final_normal_exr).is_file():
+                    QMessageBox.warning(self, "通常EXR未検出", f"通常 panorama EXR が見つかりません:\n{final_normal_exr}")
+                    return
+                if not final_sun_exr or not Path(final_sun_exr).is_file():
+                    QMessageBox.warning(self, "Sun EXR未検出", f"sun panorama EXR が見つかりません:\n{final_sun_exr}")
+                    return
 
         # Validate required external tools (fatal)
         def _tool_missing_message(tool_value, tool_name):
@@ -3065,7 +3639,10 @@ class MainWindow(QMainWindow):
             else:
                 step_labels.append("Step3 スティッチ(PTGui)")
         if run_step4:
-            step_labels.append("Step4 Final Sun Composite")
+            if auto_step4_chj2:
+                step_labels.append("Step4 CHJ2 自動 Final Composite")
+            else:
+                step_labels.append("Step4 Final Sun Composite")
         self.log_text.append("処理を開始します")
         self.log_text.append(f"入力フォルダ: {process_input_dir}")
         self.log_text.append(f"Sun merge mode: {'ON' if sun_merge_mode else 'OFF'}")
@@ -3075,6 +3652,8 @@ class MainWindow(QMainWindow):
             depth_label = self.idt_output_bit_depth_combo.currentText()
             fmt_label = self.idt_output_format_combo.currentText()
             self.log_text.append(f"IDT output: {fmt_label} / {depth_label}\n")
+            if auto_step4_chj2:
+                self.log_text.append("IDT auto-override: CHJ2 full auto では *_sun を TIFF 32-bit float で出力\n")
             if self.delete_step1_after_step2_checkbox.isChecked():
                 self.log_text.append("Step2後に Step1 TIFF を削除: ON\n")
         if run_step1 and step1_nuke_render_enabled:
@@ -3089,12 +3668,18 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
         if run_step3 and stitch_engine == "nuke_merge" and nuke_merge_ocio_path:
             self.log_text.append(f"Nuke Merge OCIO: {nuke_merge_ocio_path}\n")
+        if run_step3 and chj2_mode:
+            self.log_text.append("CHJ2 stitch filter: X-E5 以外の入力は Step3 でスキップ\n")
         if run_step4:
             self.log_text.append(f"Final template: {final_template_path}\n")
-            self.log_text.append(f"Final normal EXR: {final_normal_exr}\n")
-            self.log_text.append(f"Final sun EXR: {final_sun_exr}\n")
-            if final_output_dir:
-                self.log_text.append(f"Final output dir: {final_output_dir}\n")
+            if auto_step4_chj2:
+                self.log_text.append("Final mode: CHJ2 auto pair (_bracket + _bracket_sun)\n")
+                self.log_text.append(f"Auto pair scan root: {process_input_dir}\n")
+            else:
+                self.log_text.append(f"Final normal EXR: {final_normal_exr}\n")
+                self.log_text.append(f"Final sun EXR: {final_sun_exr}\n")
+                if final_output_dir:
+                    self.log_text.append(f"Final output dir: {final_output_dir}\n")
 
         if run_step2 and apply_ocio and ocioz_path:
             if not Path(ocioz_path).is_file():
@@ -3121,6 +3706,8 @@ class MainWindow(QMainWindow):
             run_step2=run_step2,
             run_step3=run_step3,
             run_step4=run_step4,
+            auto_step4_chj2=auto_step4_chj2,
+            chj2_mode=chj2_mode,
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
             step1_nuke_exe=step1_nuke_exe,
             step1_nuke_render_enabled=step1_nuke_render_enabled,
