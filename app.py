@@ -253,6 +253,7 @@ class WorkerThread(QThread):
         ptgui_theta_template_path=None,
         ptgui_template_override_path=None,
         stitch_nuke_exe=None,
+        shared_nuke_exe=None,
         run_step1=True,
         run_step2=False,
         run_step3=False,
@@ -292,6 +293,7 @@ class WorkerThread(QThread):
             Path(ptgui_template_override_path) if ptgui_template_override_path else None
         )
         self.stitch_nuke_exe = Path(stitch_nuke_exe) if stitch_nuke_exe else None
+        self.shared_nuke_exe = Path(shared_nuke_exe) if shared_nuke_exe else None
         self.run_step1 = run_step1
         self.run_step2 = run_step2
         self.run_step3 = run_step3
@@ -862,6 +864,8 @@ class WorkerThread(QThread):
         nuke_exe = None
         if self.idt_nuke_exe and Path(self.idt_nuke_exe).is_file():
             nuke_exe = str(self.idt_nuke_exe)
+        elif self.shared_nuke_exe and self.shared_nuke_exe.is_file():
+            nuke_exe = str(self.shared_nuke_exe)
         else:
             nuke_versions = self.config.find_nuke_versions()
             _nuke_label, nuke_exe = select_preferred_nuke_version(nuke_versions)
@@ -873,6 +877,8 @@ class WorkerThread(QThread):
     def _resolve_stitch_nuke_exe(self):
         if self.stitch_nuke_exe and self.stitch_nuke_exe.is_file():
             return str(self.stitch_nuke_exe)
+        if self.shared_nuke_exe and self.shared_nuke_exe.is_file():
+            return str(self.shared_nuke_exe)
         nuke_versions = self.config.find_nuke_versions()
         _nuke_label, nuke_exe = select_preferred_nuke_version(nuke_versions)
         if nuke_exe:
@@ -882,6 +888,8 @@ class WorkerThread(QThread):
     def _resolve_step1_nuke_exe(self):
         if self.step1_nuke_exe and self.step1_nuke_exe.is_file():
             return str(self.step1_nuke_exe)
+        if self.shared_nuke_exe and self.shared_nuke_exe.is_file():
+            return str(self.shared_nuke_exe)
         nuke_versions = self.config.find_nuke_versions()
         _nuke_label, nuke_exe = select_preferred_nuke_version(nuke_versions)
         if nuke_exe:
@@ -1963,8 +1971,6 @@ class WorkerThread(QThread):
                         self.progress_update.emit(
                             f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({output_label})"
                         )
-                        if force_sun_tiff32:
-                            self.progress_update.emit("  出力上書き理由: CHJ2 full auto + sun footage")
 
                         if acescg_output.exists():
                             acescg_output.unlink()
@@ -3738,6 +3744,7 @@ class MainWindow(QMainWindow):
         step1_nuke_exe = None
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         stitch_nuke_exe = None
+        shared_nuke_exe = None
         nuke_merge_ocio_path = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
@@ -3785,6 +3792,22 @@ class MainWindow(QMainWindow):
                 return
             auto_step4_chj2 = run_step4 and step4_allowed and (run_step1 or run_step2 or run_step3)
 
+        selected_nuke_entry = self.nuke_combo.currentData()
+        if isinstance(selected_nuke_entry, str) and selected_nuke_entry.startswith("nuke::"):
+            candidate = selected_nuke_entry.split("::", 1)[1]
+            if candidate and Path(candidate).is_file():
+                shared_nuke_exe = candidate
+
+        needs_nuke = (
+            (run_step2 and apply_ocio)
+            or step1_nuke_render_enabled
+            or (run_step3 and stitch_engine == "nuke_merge")
+            or run_step4
+        )
+        if needs_nuke and (not shared_nuke_exe):
+            nuke_versions = self.config.find_nuke_versions()
+            _preferred_label, shared_nuke_exe = select_preferred_nuke_version(nuke_versions)
+
         idt_backend_pref = None
         idt_nuke_exe = None
         idt_output_format = "exr"
@@ -3804,6 +3827,8 @@ class MainWindow(QMainWindow):
             else:
                 idt_backend_pref = str(selected).strip().lower()
 
+            if (not idt_nuke_exe) and shared_nuke_exe:
+                idt_nuke_exe = shared_nuke_exe
             if idt_backend_pref == "nuke" and (not idt_nuke_exe or not Path(idt_nuke_exe).is_file()):
                 QMessageBox.critical(
                     self, "IDT Tool Error",
@@ -3825,12 +3850,7 @@ class MainWindow(QMainWindow):
                 idt_output_bit_depth = "16"
 
         if step1_nuke_render_enabled:
-            selected = self.nuke_combo.currentData()
-            if isinstance(selected, str) and selected.startswith("nuke::"):
-                step1_nuke_exe = selected.split("::", 1)[1]
-            else:
-                nuke_versions = self.config.find_nuke_versions()
-                _preferred_label, step1_nuke_exe = select_preferred_nuke_version(nuke_versions)
+            step1_nuke_exe = shared_nuke_exe
             if not step1_nuke_exe or not Path(step1_nuke_exe).is_file():
                 QMessageBox.critical(
                     self, "Step1 Nukeレンダーエラー",
@@ -3886,8 +3906,7 @@ class MainWindow(QMainWindow):
             if isinstance(selected, str) and selected.startswith("nuke::"):
                 stitch_nuke_exe = selected.split("::", 1)[1]
             else:
-                nuke_versions = self.config.find_nuke_versions()
-                _preferred_label, stitch_nuke_exe = select_preferred_nuke_version(nuke_versions)
+                stitch_nuke_exe = shared_nuke_exe
             if not stitch_nuke_exe or not Path(stitch_nuke_exe).is_file():
                 QMessageBox.warning(
                     self,
@@ -4045,6 +4064,7 @@ class MainWindow(QMainWindow):
             ptgui_theta_template_path=self.ptgui_theta_template_path,
             ptgui_template_override_path=ptgui_template_override_path,
             stitch_nuke_exe=stitch_nuke_exe,
+            shared_nuke_exe=shared_nuke_exe,
             run_step1=run_step1,
             run_step2=run_step2,
             run_step3=run_step3,
