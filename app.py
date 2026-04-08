@@ -2066,26 +2066,26 @@ class WorkerThread(QThread):
                                 raise InterruptedError("Cancelled by user")
                             self.finished.emit(False, f"PTGui stitch failed: {export_dir}")
                             return
-                    if export_is_chart and (not self.is_dev_session):
-                        relocated_chart = self._relocate_chart_step3_exr(
-                            export_dir,
-                            inputs_sorted,
-                            pre_existing_exr_names,
-                        )
-                        if not relocated_chart:
-                            self.finished.emit(
-                                False,
-                                f"Step 3 failed: chart 出力の EXR を K_SHOW/Hdris に配置できませんでした ({export_dir})",
+                        if export_is_chart and (not self.is_dev_session):
+                            relocated_chart = self._relocate_chart_step3_exr(
+                                export_dir,
+                                inputs_sorted,
+                                pre_existing_exr_names,
                             )
-                            return
-                        chart_relocated_outputs.append(relocated_chart)
-                        processed_dirs.setdefault(relocated_chart, relocated_chart.parent)
-                    else:
-                        if export_is_chart and self.is_dev_session:
-                            self.progress_update.emit(
-                                "  DEV mode: chart 出力は step3 フォルダに保持（移動/cleanupなし）"
-                            )
-                        processed_dirs.setdefault(export_dir, export_dir)
+                            if not relocated_chart:
+                                self.finished.emit(
+                                    False,
+                                    f"Step 3 failed: chart 出力の EXR を K_SHOW/Hdris に配置できませんでした ({export_dir})",
+                                )
+                                return
+                            chart_relocated_outputs.append(relocated_chart)
+                            processed_dirs.setdefault(relocated_chart, relocated_chart.parent)
+                        else:
+                            if export_is_chart and self.is_dev_session:
+                                self.progress_update.emit(
+                                    "  DEV mode: chart 出力は step3 フォルダに保持（移動/cleanupなし）"
+                                )
+                            processed_dirs.setdefault(export_dir, export_dir)
                 self.progress_update.emit("✓ PTGui スティッチ完了")
                 if chart_relocated_outputs:
                     stitch_output_label = "PTGui スティッチ（chart→K_SHOW/Hdris へ移動）"
@@ -2252,6 +2252,10 @@ class MainWindow(QMainWindow):
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
+        ui_verbose_env = str(os.environ.get("K_HDRI_UI_VERBOSE_LOG", "") or "").strip().lower()
+        force_ui_verbose = ui_verbose_env in {"1", "true", "yes", "on"}
+        self.compact_ui_log = (not self.is_dev_session) and (not force_ui_verbose)
+        self._suppressed_progress_lines = 0
         self._auto_set_path_steps = False
         self._cached_merge_input_mode = None
         self.worker = None
@@ -3741,13 +3745,25 @@ class MainWindow(QMainWindow):
 
     def update_progress(self, message):
         """Update progress in the log output."""
-        self.log_text.append(message)
+        text = str(message or "")
+        if self.compact_ui_log and self._is_noisy_progress_line(text):
+            self._suppressed_progress_lines += 1
+            return
+
+        if self._suppressed_progress_lines > 0:
+            self.log_text.append(f"... {self._suppressed_progress_lines} 件の詳細ログを省略")
+            self._suppressed_progress_lines = 0
+        self.log_text.append(text)
 
     def processing_finished(self, success, message):
         """Handle completion of processing."""
         # Re-enable Qt log handler after subprocess work is done
         if self.log_handler:
             logging.getLogger().addHandler(self.log_handler)
+
+        if self._suppressed_progress_lines > 0:
+            self.log_text.append(f"... {self._suppressed_progress_lines} 件の詳細ログを省略")
+            self._suppressed_progress_lines = 0
 
         self.progress_bar.setVisible(False)
         self.start_btn.setEnabled(True)
@@ -3775,6 +3791,42 @@ class MainWindow(QMainWindow):
                     self.worker = None
 
             QTimer.singleShot(100, cleanup)
+
+    @staticmethod
+    def _is_high_signal_progress_line(text):
+        lowered = str(text or "").lower()
+        high_signal_tokens = (
+            "error",
+            "failed",
+            "warning",
+            "traceback",
+            "exception",
+            "失敗",
+            "エラー",
+            "警告",
+            "中止",
+        )
+        return any(token in lowered for token in high_signal_tokens)
+
+    def _is_noisy_progress_line(self, text):
+        line = str(text or "")
+        stripped = line.strip()
+        if not stripped:
+            return False
+
+        # File lists and command-tail detail lines are the main UI noise.
+        if line.startswith("  - ") or line.startswith("    - "):
+            return True
+        if line.startswith("    ") and not self._is_high_signal_progress_line(line):
+            return True
+
+        # Per-file confirmation lines quickly flood the UI log.
+        if stripped.startswith("✓ Completed:") or stripped.startswith("✓ Step1作成:"):
+            return True
+        if stripped.startswith("EXIF コピー:") or stripped.startswith("  EXIF コピー:"):
+            return True
+
+        return False
 
 
 def main():
