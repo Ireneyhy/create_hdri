@@ -4,6 +4,8 @@ import os
 import platform
 import subprocess
 import json
+import base64
+import hashlib
 import re
 import logging
 import shutil
@@ -492,6 +494,112 @@ def inject_ptgui_image_metadata(project_path, image_metadata_by_filename):
     return updated
 
 
+def inject_ptgui_group_mask(project_path, mask_path, target_filenames):
+    """Embed a PTGui mask bitmap asset and assign it to groups containing target images."""
+    project_path = Path(project_path)
+    mask_path = Path(mask_path) if mask_path else None
+    if not project_path.is_file() or not mask_path or not mask_path.is_file():
+        return 0
+
+    keyed_targets = {
+        _normalize_ptgui_filename_key(Path(name).name)
+        for name in (target_filenames or [])
+        if str(name).strip()
+    }
+    if not keyed_targets:
+        return 0
+
+    try:
+        with project_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logging.warning(f"Failed to parse PTGui project JSON ({project_path}): {e}")
+        return 0
+
+    try:
+        mask_bytes = mask_path.read_bytes()
+    except Exception as e:
+        logging.warning(f"Failed to read PTGui mask bitmap ({mask_path}): {e}")
+        return 0
+
+    asset_id = hashlib.md5(mask_bytes).hexdigest()
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        assets = []
+        data["assets"] = assets
+
+    if not any(isinstance(asset, dict) and asset.get("id") == asset_id for asset in assets):
+        assets.append({
+            "id": asset_id,
+            "contenttype": "image/png",
+            "size": len(mask_bytes),
+            "encodedsize": len(base64.b64encode(mask_bytes)),
+            "data": base64.b64encode(mask_bytes).decode("ascii"),
+        })
+
+    project_obj = data.get("project", {})
+    group_collections = []
+    for key in ("imagesets", "imagegroups"):
+        groups = project_obj.get(key)
+        if isinstance(groups, list):
+            group_collections.append(groups)
+
+    if not group_collections:
+        logging.warning(f"PTGui project has no imagesets/imagegroups for mask injection: {project_path}")
+        return 0
+
+    updated_groups = 0
+    seen_group_ids = set()
+    for groups in group_collections:
+        for group in groups:
+            images = group.get("images", [])
+            if not isinstance(images, list):
+                continue
+            contains_target = False
+            for image in images:
+                filename = image.get("filename")
+                if not filename:
+                    continue
+                fname_key = _normalize_ptgui_filename_key(Path(filename).name)
+                if fname_key in keyed_targets:
+                    contains_target = True
+                    break
+            if not contains_target:
+                continue
+
+            group["maskbitmap"] = asset_id
+            linkable = group.get("linkable")
+            if isinstance(linkable, dict):
+                linkable["maskbitmap"] = asset_id
+            group_id = id(group)
+            if group_id not in seen_group_ids:
+                seen_group_ids.add(group_id)
+                updated_groups += 1
+
+    if updated_groups <= 0:
+        logging.warning(
+            "PTGui mask injection found no matching groups in %s for %s",
+            project_path,
+            ", ".join(sorted({Path(name).name for name in target_filenames})[:12]),
+        )
+        return 0
+
+    try:
+        with project_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        logging.warning(f"Failed to write PTGui project JSON ({project_path}): {e}")
+        return 0
+
+    logging.info(
+        "Injected PTGui mask '%s' into %d group(s) in %s",
+        mask_path.name,
+        updated_groups,
+        project_path,
+    )
+    return updated_groups
+
+
 def set_ptgui_stitchonlyifcontrolpoints(project_path, enabled):
     """Toggle PTGui batch stitch guard that blocks output when CP coverage is incomplete."""
     project_path = Path(project_path)
@@ -552,6 +660,8 @@ def run_ptgui_stitch(
     project_template=None,
     should_abort=None,
     image_metadata_by_filename=None,
+    mask_bitmap_path=None,
+    mask_target_filenames=None,
     prevent_overwrite=False,
 ):
     """Run PTGui stitch for a list of input images.
@@ -650,6 +760,9 @@ def run_ptgui_stitch(
     else:
         logging.warning("PTGui stitch aborted: no source metadata map was provided.")
         return False
+
+    if mask_bitmap_path and mask_target_filenames:
+        inject_ptgui_group_mask(project_path, mask_bitmap_path, mask_target_filenames)
 
     if set_ptgui_tonemappanorama(project_path, False):
         logging.info("PTGui project updated: hdrsettings.tonemappanorama=False")

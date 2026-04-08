@@ -323,6 +323,7 @@ class WorkerThread(QThread):
         self._template_warning_shown = False
         self._darktable_unc_warning_shown = False
         self._source_exposure_cache = {}
+        self._chart_match_image_cache = {}
         self.ocio_output_space = (os.environ.get("K_HDRI_OCIO_OUT_SPACE", "ACEScg") or "ACEScg").strip()
         self.ocio_working_space = (
             os.environ.get("K_HDRI_OCIO_WORKING_SPACE", self.ocio_output_space) or self.ocio_output_space
@@ -471,6 +472,274 @@ class WorkerThread(QThread):
         return any(str(part).lower().endswith("_sun") for part in parts if str(part))
 
     @staticmethod
+    def _is_generated_export_dir_name(name):
+        text = str(name or "").strip().lower()
+        return text.startswith("k_createhdri_exported")
+
+    def _build_chart_pair_key(self, path_value, *, chart_as_bracket=False):
+        try:
+            parts = self._parts_after_hdr(path_value)
+        except Exception:
+            parts = Path(path_value).parts
+
+        key_parts = []
+        for part in parts:
+            text = str(part).strip()
+            if not text:
+                continue
+            lower = text.lower()
+            if lower == "old":
+                continue
+            if self._is_generated_export_dir_name(text):
+                continue
+            if lower.startswith("step1_") or lower.startswith("step2_") or lower.startswith("step3_"):
+                continue
+            if chart_as_bracket and lower.endswith("_chart"):
+                text = f"{text[:-len('_chart')]}_bracket"
+            key_parts.append(text)
+        return "/".join(key_parts).lower()
+
+    def _resolve_chart_match_image_path(self, image_path, source_hint=None):
+        image_path = Path(image_path)
+        source_hint = Path(source_hint) if source_hint else None
+        candidate_paths = []
+        if source_hint:
+            candidate_paths.append(source_hint)
+        candidate_paths.append(image_path)
+
+        preview_exts = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
+        raw_exts = (".raf", ".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2")
+
+        def _append_sibling_previews(path_obj):
+            stem = path_obj.stem
+            for ext in preview_exts:
+                candidate_paths.append(path_obj.with_name(f"{stem}{ext}"))
+                candidate_paths.append(path_obj.with_name(f"{stem}{ext.upper()}"))
+
+        for path_obj in list(candidate_paths):
+            suffix = path_obj.suffix.lower()
+            if suffix in raw_exts:
+                _append_sibling_previews(path_obj)
+            elif suffix == ".exr":
+                resolved = self._find_exposure_source_for_exr(path_obj)
+                if resolved:
+                    candidate_paths.append(resolved)
+                    _append_sibling_previews(resolved)
+            elif suffix in (".tif", ".tiff") and source_hint and source_hint != path_obj:
+                _append_sibling_previews(source_hint)
+
+        seen = set()
+        for candidate in candidate_paths:
+            candidate = Path(candidate)
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file() and candidate.suffix.lower() in preview_exts:
+                return candidate
+        return None
+
+    def _load_chart_match_image(self, image_path, source_hint=None):
+        cache_key = f"{Path(image_path)}|{Path(source_hint) if source_hint else ''}"
+        if cache_key in self._chart_match_image_cache:
+            return self._chart_match_image_cache[cache_key]
+
+        preview_path = self._resolve_chart_match_image_path(image_path, source_hint=source_hint)
+        if not preview_path:
+            self._chart_match_image_cache[cache_key] = None
+            return None
+
+        try:
+            import cv2
+        except Exception:
+            self._chart_match_image_cache[cache_key] = None
+            return None
+
+        image = cv2.imread(str(preview_path), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            self._chart_match_image_cache[cache_key] = None
+            return None
+
+        image = cv2.resize(image, (1200, 800))
+        height, width = image.shape[:2]
+        y0 = max(0, int(height * 0.15))
+        y1 = min(height, int(height * 0.85))
+        x0 = max(0, int(width * 0.15))
+        x1 = min(width, int(width * 0.85))
+        cropped = image[y0:y1, x0:x1]
+        if cropped.size == 0:
+            cropped = image
+        processed = cv2.equalizeHist(cropped)
+        self._chart_match_image_cache[cache_key] = processed
+        return processed
+
+    @staticmethod
+    def _score_chart_match_pair(image_a, image_b):
+        try:
+            import cv2
+        except Exception:
+            return 0
+
+        orb = cv2.ORB_create(2500)
+        _ka, desc_a = orb.detectAndCompute(image_a, None)
+        _kb, desc_b = orb.detectAndCompute(image_b, None)
+        if desc_a is None or desc_b is None:
+            return 0
+
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        matches = matcher.match(desc_a, desc_b)
+        if not matches:
+            return 0
+        good = [match for match in matches if match.distance < 48]
+        return len(good)
+
+    def _detect_chart_replacement_angle(
+        self,
+        chart_inputs,
+        bracket_inputs,
+        chart_sources=None,
+        bracket_sources=None,
+    ):
+        chart_inputs = sorted([Path(p) for p in chart_inputs], key=lambda p: p.name)
+        bracket_inputs = sorted([Path(p) for p in bracket_inputs], key=lambda p: p.name)
+        if len(chart_inputs) != 9 or len(bracket_inputs) != 36:
+            return None, "unexpected frame counts"
+
+        chart_sources = chart_sources or {}
+        bracket_sources = bracket_sources or {}
+        compare_count = min(7, len(chart_inputs))
+        if compare_count <= 0:
+            return None, "no comparable frames"
+
+        group_scores = []
+        for group_index in range(4):
+            group_start = group_index * 9
+            group_inputs = bracket_inputs[group_start:group_start + 9]
+            per_frame_scores = []
+            for frame_index in range(compare_count):
+                chart_path = chart_inputs[frame_index]
+                bracket_path = group_inputs[frame_index]
+                chart_image = self._load_chart_match_image(
+                    chart_path,
+                    source_hint=chart_sources.get(chart_path.name),
+                )
+                bracket_image = self._load_chart_match_image(
+                    bracket_path,
+                    source_hint=bracket_sources.get(bracket_path.name),
+                )
+                if chart_image is None or bracket_image is None:
+                    continue
+                per_frame_scores.append(self._score_chart_match_pair(chart_image, bracket_image))
+            if per_frame_scores:
+                score_mean = sum(per_frame_scores) / float(len(per_frame_scores))
+            else:
+                score_mean = 0.0
+            group_scores.append((score_mean, group_index, per_frame_scores))
+
+        if not group_scores:
+            return None, "no match scores"
+
+        group_scores.sort(key=lambda item: item[0], reverse=True)
+        best_mean, best_group, best_scores = group_scores[0]
+        second_mean = group_scores[1][0] if len(group_scores) > 1 else 0.0
+
+        if best_mean < 20:
+            return None, f"best score too low ({best_mean:.1f})"
+        if second_mean > 0 and best_mean < (second_mean * 1.5):
+            return None, f"ambiguous scores ({best_mean:.1f} vs {second_mean:.1f})"
+
+        score_text = ",".join(str(int(v)) for v in best_scores)
+        return best_group, f"match score mean={best_mean:.1f} second={second_mean:.1f} frames=[{score_text}]"
+
+    def _inject_chart_inputs_into_bracket_groups(
+        self,
+        ptgui_inputs,
+        ptgui_image_metadata,
+        ptgui_camera_models,
+        step3_export_is_sun,
+        ptgui_input_sources,
+    ):
+        unresolved = []
+        chart_export_dirs = sorted(
+            [Path(export_dir) for export_dir in ptgui_inputs.keys() if self._is_chart_footage_path(export_dir)],
+            key=lambda p: str(p),
+        )
+        if not chart_export_dirs:
+            return unresolved
+
+        bracket_dirs_by_key = {}
+        for export_dir in sorted((Path(p) for p in ptgui_inputs.keys()), key=lambda p: str(p)):
+            if self._is_chart_footage_path(export_dir):
+                continue
+            if self._is_sun_footage_path(export_dir):
+                continue
+            bracket_key = self._build_chart_pair_key(export_dir)
+            if bracket_key:
+                bracket_dirs_by_key[bracket_key] = export_dir
+
+        for chart_export_dir in chart_export_dirs:
+            chart_key = self._build_chart_pair_key(chart_export_dir, chart_as_bracket=True)
+            bracket_export_dir = bracket_dirs_by_key.get(chart_key)
+            if not bracket_export_dir:
+                detail = f"bracket counterpart not found for {chart_export_dir}"
+                self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
+                unresolved.append(detail)
+                continue
+
+            chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
+            bracket_inputs = sorted({Path(p) for p in ptgui_inputs.get(bracket_export_dir, [])}, key=lambda p: p.name)
+            if len(chart_inputs) != 9 or len(bracket_inputs) != 36:
+                detail = (
+                    f"expected 9 chart + 36 bracket frames for {chart_export_dir}, "
+                    f"got {len(chart_inputs)} + {len(bracket_inputs)}"
+                )
+                self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
+                unresolved.append(detail)
+                continue
+
+            angle_index, detail = self._detect_chart_replacement_angle(
+                chart_inputs,
+                bracket_inputs,
+                chart_sources=ptgui_input_sources.get(chart_export_dir, {}),
+                bracket_sources=ptgui_input_sources.get(bracket_export_dir, {}),
+            )
+            if angle_index is None:
+                failure_detail = f"angle detection failed for {chart_export_dir} ({detail})"
+                self.progress_update.emit(f"  CHJ2 chart injection failed: {failure_detail}")
+                unresolved.append(failure_detail)
+                continue
+
+            start = angle_index * 9
+            end = start + 9
+            replaced_inputs = bracket_inputs[:start] + chart_inputs + bracket_inputs[end:]
+            ptgui_inputs[bracket_export_dir] = replaced_inputs
+
+            merged_metadata = dict(ptgui_image_metadata.get(bracket_export_dir, {}) or {})
+            merged_metadata.update(ptgui_image_metadata.get(chart_export_dir, {}) or {})
+            ptgui_image_metadata[bracket_export_dir] = merged_metadata
+
+            merged_sources = dict(ptgui_input_sources.get(bracket_export_dir, {}) or {})
+            merged_sources.update(ptgui_input_sources.get(chart_export_dir, {}) or {})
+            ptgui_input_sources[bracket_export_dir] = merged_sources
+
+            chart_models = ptgui_camera_models.get(chart_export_dir)
+            if chart_models:
+                ptgui_camera_models.setdefault(bracket_export_dir, set()).update(chart_models)
+
+            ptgui_inputs.pop(chart_export_dir, None)
+            ptgui_image_metadata.pop(chart_export_dir, None)
+            ptgui_camera_models.pop(chart_export_dir, None)
+            ptgui_input_sources.pop(chart_export_dir, None)
+            step3_export_is_sun.pop(chart_export_dir, None)
+
+            self.progress_update.emit(
+                "  CHJ2 chart injection: "
+                f"{chart_export_dir.parent.name} -> {bracket_export_dir.parent.name} "
+                f"angle {angle_index + 1}/4 ({detail})"
+            )
+        return unresolved
+
+    @staticmethod
     def _is_theta_z1_camera_model(model):
         return WorkerThread._normalize_camera_model(model) in {"RICOH THETA Z1", "THETA Z1"}
 
@@ -507,6 +776,16 @@ class WorkerThread(QThread):
             return self.ptgui_sun_template_path
         if self.ptgui_template_path and self.ptgui_template_path.is_file():
             return self.ptgui_template_path
+        return None
+
+    @staticmethod
+    def _resolve_chart_mask_for_template(template_path):
+        template_path = Path(template_path) if template_path else None
+        if not template_path or not template_path.is_file():
+            return None
+        candidate = template_path.with_name("chart.png")
+        if candidate.is_file():
+            return candidate
         return None
 
     def _get_source_exposure_metadata(self, source_path):
@@ -1763,6 +2042,7 @@ class WorkerThread(QThread):
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
                 ptgui_image_metadata = {}
+                ptgui_input_sources = {}
                 step3_run_export_dirs = {}
                 step3_export_is_sun = {}
                 chart_relocated_outputs = []
@@ -1852,6 +2132,7 @@ class WorkerThread(QThread):
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[acescg_image.name] = source_meta
+                        ptgui_input_sources.setdefault(ptgui_export_dir, {})[acescg_image.name] = raw_path
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
@@ -1869,6 +2150,7 @@ class WorkerThread(QThread):
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[tiff_path.name] = source_meta
+                        ptgui_input_sources.setdefault(ptgui_export_dir, {})[tiff_path.name] = raw_path
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                         step1_ptgui_inputs += 1
@@ -1890,6 +2172,9 @@ class WorkerThread(QThread):
                         if not _accept_chj2_xe5_only(cam_model, Path(exr_path).name):
                             continue
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(exr_path)
+                        ptgui_input_sources.setdefault(ptgui_export_dir, {})[Path(exr_path).name] = (
+                            source_path or exr_path
+                        )
                         if not source_path:
                             continue
                         source_meta = self._get_source_exposure_metadata(source_path)
@@ -1910,6 +2195,7 @@ class WorkerThread(QThread):
                         source_meta = self._get_source_exposure_metadata(tiff_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = source_meta
+                        ptgui_input_sources.setdefault(ptgui_export_dir, {})[Path(tiff_path).name] = tiff_path
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                 for export_dir, files in direct_step3_rec2020_tiffs.items():
@@ -1930,6 +2216,9 @@ class WorkerThread(QThread):
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
                     if theta_inputs:
                         ptgui_inputs.setdefault(ptgui_export_dir, []).extend(theta_inputs)
+                        source_map = ptgui_input_sources.setdefault(ptgui_export_dir, {})
+                        for theta_input in theta_inputs:
+                            source_map[Path(theta_input).name] = theta_input
                 for export_dir, files in direct_step3_step1_inputs.items():
                     ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                     keep_files = list(files)
@@ -1947,6 +2236,7 @@ class WorkerThread(QThread):
                         source_meta = self._get_source_exposure_metadata(meta_source_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(image_path).name] = source_meta
+                        ptgui_input_sources.setdefault(ptgui_export_dir, {})[Path(image_path).name] = meta_source_path
                         cam_model = self._detect_camera_model(meta_source_path)
                         if not cam_model:
                             cam_model = self._detect_camera_model(image_path)
@@ -1967,6 +2257,34 @@ class WorkerThread(QThread):
                             False,
                             "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
                             "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff* の画像を用意してください。"
+                        )
+                        return
+
+                if ptgui_inputs:
+                    chart_injection_errors = self._inject_chart_inputs_into_bracket_groups(
+                        ptgui_inputs,
+                        ptgui_image_metadata,
+                        ptgui_camera_models,
+                        step3_export_is_sun,
+                        ptgui_input_sources,
+                    )
+                    if chart_injection_errors:
+                        self.finished.emit(
+                            False,
+                            "Step 3 failed: chart input could not be injected into the bracket panorama.\n"
+                            + "\n".join(chart_injection_errors[:5]),
+                        )
+                        return
+                    remaining_chart_dirs = [
+                        str(Path(export_dir))
+                        for export_dir in ptgui_inputs.keys()
+                        if self._is_chart_footage_path(export_dir)
+                    ]
+                    if remaining_chart_dirs:
+                        self.finished.emit(
+                            False,
+                            "Step 3 failed: standalone chart PTGui stitch is disabled, but chart inputs remain:\n"
+                            + "\n".join(remaining_chart_dirs[:5]),
                         )
                         return
 
@@ -2049,6 +2367,25 @@ class WorkerThread(QThread):
                             self._template_warning_shown = True
 
                         pre_existing_exr_names = {p.name for p in Path(export_dir).glob("*.exr")}
+                        source_map_for_export = ptgui_input_sources.get(export_dir, {})
+                        chart_input_names = sorted(
+                            {
+                                Path(p).name
+                                for p in inputs_sorted
+                                if self._is_chart_footage_path(source_map_for_export.get(Path(p).name, p))
+                            }
+                        )
+                        chart_mask_path = None
+                        if chart_input_names:
+                            chart_mask_path = self._resolve_chart_mask_for_template(template_path)
+                            if chart_mask_path:
+                                self.progress_update.emit(
+                                    f"  PTGui chart mask 使用: {chart_mask_path} ({len(chart_input_names)} files)"
+                                )
+                            else:
+                                self.progress_update.emit(
+                                    "  PTGui chart mask: chart inputs detected but chart.png was not found next to the template"
+                                )
                         ptgui_output_ext = "exr" if export_is_chart else (
                             "tiff" if (self.idt_mode and self.idt_output_format == "tiff") else "exr"
                         )
@@ -2060,6 +2397,8 @@ class WorkerThread(QThread):
                             project_template=template_path,
                             should_abort=self.is_aborted,
                             image_metadata_by_filename=metadata_for_export,
+                            mask_bitmap_path=chart_mask_path,
+                            mask_target_filenames=chart_input_names,
                             prevent_overwrite=allow_direct_step3,
                         ):
                             if self.is_aborted():
@@ -2576,7 +2915,7 @@ class MainWindow(QMainWindow):
 
         self.final_output_dir_input = QLineEdit()
         self.final_output_dir_input.setPlaceholderText(
-            "出力フォルダ（任意、未指定なら K_SHOW/Hdris/<year-range>。解析不可時は step4_nuke_finalize）"
+            "出力フォルダ（任意、未指定なら K_SHOW/Hdris/<seq-shot>。解析不可時は step4_nuke_finalize）"
         )
         self.final_output_dir_input.textChanged.connect(self.refresh_output_preview_labels)
         self.final_output_dir_browse_btn = QPushButton("参照…")
