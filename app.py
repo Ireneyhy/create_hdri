@@ -260,6 +260,7 @@ class WorkerThread(QThread):
         run_step4=False,
         auto_step4_chj2=False,
         chj2_mode=False,
+        write_xlsx_report=False,
         delete_step1_after_step2=False,
         step1_nuke_exe=None,
         step1_nuke_render_enabled=False,
@@ -300,6 +301,7 @@ class WorkerThread(QThread):
         self.run_step4 = run_step4
         self.auto_step4_chj2 = bool(auto_step4_chj2)
         self.chj2_mode = bool(chj2_mode)
+        self.write_xlsx_report = bool(write_xlsx_report)
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
         self.step1_nuke_exe = Path(step1_nuke_exe) if step1_nuke_exe else None
@@ -406,19 +408,6 @@ class WorkerThread(QThread):
 
     def _emit_file_preview(self, title, files, *, limit=20):
         self.safe_emit(self.progress_update, f"{title}: {len(files)}")
-        if not files:
-            return
-        base_dir = self.dng_dir
-        for file_path in files[:limit]:
-            try:
-                rel = file_path.relative_to(base_dir)
-                label = str(rel)
-            except Exception:
-                label = str(file_path)
-            self.safe_emit(self.progress_update, f"  - {label}")
-        remain = len(files) - limit
-        if remain > 0:
-            self.safe_emit(self.progress_update, f"  ... 他 {remain} 件")
 
     def safe_emit(self, signal, *args):
         """Emit signal with small delay to avoid overwhelming Qt event loop."""
@@ -662,12 +651,13 @@ class WorkerThread(QThread):
         ptgui_input_sources,
     ):
         unresolved = []
+        skipped_brackets = []  # list of (bracket_export_dir, detail) for shots skipped due to injection failure
         chart_export_dirs = sorted(
             [Path(export_dir) for export_dir in ptgui_inputs.keys() if self._is_chart_footage_path(export_dir)],
             key=lambda p: str(p),
         )
         if not chart_export_dirs:
-            return unresolved
+            return unresolved, skipped_brackets
 
         bracket_dirs_by_key = {}
         for export_dir in sorted((Path(p) for p in ptgui_inputs.keys()), key=lambda p: str(p)):
@@ -686,6 +676,11 @@ class WorkerThread(QThread):
                 detail = f"bracket counterpart not found for {chart_export_dir}"
                 self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
                 unresolved.append(detail)
+                ptgui_inputs.pop(chart_export_dir, None)
+                ptgui_image_metadata.pop(chart_export_dir, None)
+                ptgui_camera_models.pop(chart_export_dir, None)
+                ptgui_input_sources.pop(chart_export_dir, None)
+                step3_export_is_sun.pop(chart_export_dir, None)
                 continue
 
             chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
@@ -697,6 +692,13 @@ class WorkerThread(QThread):
                 )
                 self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
                 unresolved.append(detail)
+                for skip_dir in (chart_export_dir, bracket_export_dir):
+                    ptgui_inputs.pop(skip_dir, None)
+                    ptgui_image_metadata.pop(skip_dir, None)
+                    ptgui_camera_models.pop(skip_dir, None)
+                    ptgui_input_sources.pop(skip_dir, None)
+                    step3_export_is_sun.pop(skip_dir, None)
+                skipped_brackets.append((bracket_export_dir, detail))
                 continue
 
             angle_index, detail = self._detect_chart_replacement_angle(
@@ -709,6 +711,13 @@ class WorkerThread(QThread):
                 failure_detail = f"angle detection failed for {chart_export_dir} ({detail})"
                 self.progress_update.emit(f"  CHJ2 chart injection failed: {failure_detail}")
                 unresolved.append(failure_detail)
+                for skip_dir in (chart_export_dir, bracket_export_dir):
+                    ptgui_inputs.pop(skip_dir, None)
+                    ptgui_image_metadata.pop(skip_dir, None)
+                    ptgui_camera_models.pop(skip_dir, None)
+                    ptgui_input_sources.pop(skip_dir, None)
+                    step3_export_is_sun.pop(skip_dir, None)
+                skipped_brackets.append((bracket_export_dir, failure_detail))
                 continue
 
             start = angle_index * 9
@@ -739,7 +748,7 @@ class WorkerThread(QThread):
                 f"{chart_export_dir.parent.name} -> {bracket_export_dir.parent.name} "
                 f"angle {angle_index + 1}/4 ({detail})"
             )
-        return unresolved
+        return unresolved, skipped_brackets
 
     @staticmethod
     def _is_theta_z1_camera_model(model):
@@ -1309,7 +1318,6 @@ class WorkerThread(QThread):
             try:
                 tiff_path.unlink()
                 deleted_files.append(tiff_path)
-                self.progress_update.emit(f"  Step1削除: {tiff_path.name}")
             except Exception as e:
                 self.progress_update.emit(f"  Step1削除失敗: {tiff_path.name} ({e})")
 
@@ -1547,24 +1555,26 @@ class WorkerThread(QThread):
                 slot[role] = exr_path
 
         if not pairs:
-            report_dir = derive_step4_output_dir_from_normal_exr(exr_candidates[0]) if exr_candidates else None
-            if not report_dir:
-                report_dir = self.dng_dir
-            report_dir = Path(report_dir)
-            report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
-            write_simple_xlsx(
-                report_path,
-                headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
-                rows=[[
-                    "",
-                    "",
-                    "",
-                    str(report_dir),
-                    "NO_PAIR",
-                    "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
-                ]],
-            )
-            self.progress_update.emit(f"  Auto composite report: {report_path}")
+            report_path = None
+            if self.write_xlsx_report:
+                report_dir = derive_step4_output_dir_from_normal_exr(exr_candidates[0]) if exr_candidates else None
+                if not report_dir:
+                    report_dir = self.dng_dir
+                report_dir = Path(report_dir)
+                report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+                write_simple_xlsx(
+                    report_path,
+                    headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
+                    rows=[[
+                        "",
+                        "",
+                        "",
+                        str(report_dir),
+                        "NO_PAIR",
+                        "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
+                    ]],
+                )
+                self.progress_update.emit(f"  Auto composite report: {report_path}")
             return False, "Step 4(auto) failed: _bracket / _bracket_sun の Step3 EXR ペアが見つかりません。", report_path
 
         if ignored_non_bracket > 0:
@@ -1629,16 +1639,18 @@ class WorkerThread(QThread):
                     detail,
                 ])
 
-        if not report_dir:
-            report_dir = derive_step4_output_dir_from_normal_exr(self.dng_dir) or self.dng_dir
-        report_dir = Path(report_dir)
-        report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
-        write_simple_xlsx(
-            report_path,
-            headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
-            rows=report_rows,
-        )
-        self.progress_update.emit(f"  Auto composite report: {report_path}")
+        report_path = None
+        if self.write_xlsx_report:
+            if not report_dir:
+                report_dir = derive_step4_output_dir_from_normal_exr(self.dng_dir) or self.dng_dir
+            report_dir = Path(report_dir)
+            report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+            write_simple_xlsx(
+                report_path,
+                headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
+                rows=report_rows,
+            )
+            self.progress_update.emit(f"  Auto composite report: {report_path}")
 
         if failed_count > 0:
             msg = (
@@ -2042,6 +2054,7 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"  削除件数: {step1_cleanup_count}")
 
             stitch_output_label = None
+            skipped_bracket_dirs = []
             if self.run_step3 and self.stitch_engine == "ptgui":
                 self._check_abort()
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
@@ -2267,20 +2280,13 @@ class WorkerThread(QThread):
                         return
 
                 if ptgui_inputs:
-                    chart_injection_errors = self._inject_chart_inputs_into_bracket_groups(
+                    _chart_errors, skipped_bracket_dirs = self._inject_chart_inputs_into_bracket_groups(
                         ptgui_inputs,
                         ptgui_image_metadata,
                         ptgui_camera_models,
                         step3_export_is_sun,
                         ptgui_input_sources,
                     )
-                    if chart_injection_errors:
-                        self.finished.emit(
-                            False,
-                            "Step 3 failed: chart input could not be injected into the bracket panorama.\n"
-                            + "\n".join(chart_injection_errors[:5]),
-                        )
-                        return
                     remaining_chart_dirs = [
                         str(Path(export_dir))
                         for export_dir in ptgui_inputs.keys()
@@ -2311,8 +2317,6 @@ class WorkerThread(QThread):
                         self.progress_update.emit(
                             f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
                         )
-                        for p in inputs_sorted:
-                            self.progress_update.emit(f"    - {p}")
                         camera_models = ptgui_camera_models.get(export_dir, set())
                         model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
                         theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
@@ -2512,19 +2516,20 @@ class WorkerThread(QThread):
                     self.finished.emit(False, f"{auto_msg}{report_suffix}")
                     return
 
-            export_folders_str = []
-            seen_export_paths = set()
+            _raw_export_paths = set()
             for p in processed_dirs.values():
                 out_path = Path(p)
                 if self.run_step1 and out_path.name.startswith("K_CreateHDRI_exported"):
                     step1_dir = out_path / "step1_tiff"
                     if step1_dir.is_dir():
                         out_path = step1_dir
-                out_str = str(out_path)
-                if out_str in seen_export_paths:
-                    continue
-                seen_export_paths.add(out_str)
-                export_folders_str.append(out_str)
+                _raw_export_paths.add(out_path)
+            # Drop any path that is a strict parent of another path in the set
+            # (e.g. K_CreateHDRI_exported_003 when step3_ptgui also appears)
+            export_folders_str = sorted(
+                str(p) for p in _raw_export_paths
+                if not any(p != q and str(q).startswith(str(p) + "/") for q in _raw_export_paths)
+            )
             completed_steps = []
             if self.run_step1:
                 completed_steps.append("Step 1: 現像")
@@ -2561,7 +2566,20 @@ class WorkerThread(QThread):
             if step1_cleanup_count:
                 output_lines.append(f"  - Step1 TIFF cleanup ({step1_cleanup_count} files deleted)")
 
+            if skipped_bracket_dirs:
+                self.progress_update.emit(
+                    "\n[警告] 以下のショットは角度検出に失敗したためスキップされました。手動でスティッチしてください："
+                )
+                for bracket_dir, reason in skipped_bracket_dirs:
+                    self.progress_update.emit(f"  - {Path(bracket_dir).parent.name}: {reason}")
+
             self.progress_update.emit("\n✓ 処理完了")
+
+            if skipped_bracket_dirs:
+                output_lines.append("[警告] 以下のショットは角度検出に失敗したためスキップされました。手動でスティッチしてください：")
+                for bracket_dir, reason in skipped_bracket_dirs:
+                    output_lines.append(f"  - {Path(bracket_dir).parent.name}: {reason}")
+
             result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
             self.finished.emit(True, result_msg)
 
@@ -2930,6 +2948,10 @@ class MainWindow(QMainWindow):
         final_output_layout.addWidget(self.final_output_dir_input)
         final_output_layout.addWidget(self.final_output_dir_browse_btn)
         step4_layout.addLayout(final_output_layout)
+
+        self.enable_xlsx_report_checkbox = QCheckBox("Auto composite report (XLSX) を出力")
+        self.enable_xlsx_report_checkbox.setChecked(False)
+        step4_layout.addWidget(self.enable_xlsx_report_checkbox)
 
         self.final_note_label = QLabel("※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。")
         self.final_note_label.setWordWrap(True)
@@ -4071,6 +4093,7 @@ class MainWindow(QMainWindow):
             run_step4=run_step4,
             auto_step4_chj2=auto_step4_chj2,
             chj2_mode=chj2_mode,
+            write_xlsx_report=self.enable_xlsx_report_checkbox.isChecked(),
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
             step1_nuke_exe=step1_nuke_exe,
             step1_nuke_render_enabled=step1_nuke_render_enabled,

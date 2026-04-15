@@ -277,8 +277,6 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
             )
 
         if capture_output:
-            if stdout:
-                logging.info(stdout)
             if stderr:
                 logging.warning(stderr)
         return True
@@ -721,7 +719,7 @@ def run_ptgui_stitch(
             create_ok = run_command(
                 cmd_with_template,
                 "PTGui(createproject, template)",
-                capture_output=False,
+                capture_output=True,
                 isolate_qt=True,
                 should_abort=should_abort,
             )
@@ -737,7 +735,7 @@ def run_ptgui_stitch(
         create_ok = run_command(
             cmd_create,
             "PTGui(createproject)",
-            capture_output=False,
+            capture_output=True,
             isolate_qt=True,
             should_abort=should_abort,
         )
@@ -747,7 +745,7 @@ def run_ptgui_stitch(
         return run_command(
             cmd_legacy,
             "PTGui(legacy)",
-            capture_output=False,
+            capture_output=True,
             isolate_qt=True,
             should_abort=should_abort,
         )
@@ -783,7 +781,7 @@ def run_ptgui_stitch(
     stitch_ok = run_command(
         cmd_stitch,
         "PTGui(stitchnogui)",
-        capture_output=False,
+        capture_output=True,
         isolate_qt=True,
         should_abort=should_abort,
     )
@@ -861,56 +859,34 @@ def run_exiftool(config, source_file, target_file):
         logging.warning(f"exiftool not found: {config.exiftool}. Skipping EXIF copy.")
         return False
 
-    # Check file type - EXR files need special handling
+    # exiftool does not support writing to EXR files — skip silently
     target_path = Path(target_file)
-    is_exr = target_path.suffix.lower() == ".exr"
+    if target_path.suffix.lower() == ".exr":
+        return False
 
-    if is_exr:
-        # For EXR, keep broad metadata copy where possible, then force key tags
-        # into EXR attributes so Make/Model/LensModel survive reliably.
-        exiftool_cmd = [
-            config.exiftool,
-            "-overwrite_original",
-            "-m",
-            "-TagsFromFile",
-            source_file,
-            "-all:all",
-            "-EXR:Make<Make",
-            "-EXR:Model<Model",
-            "-EXR:LensModel<LensModel",
-            "-EXR:FocalLength<FocalLength",
-            "-EXR:FocalLengthIn35mmFormat<FocalLengthIn35mmFormat",
-            "-EXR:ExposureTime<ExposureTime",
-            "-EXR:FNumber<FNumber",
-            "-EXR:ISO<ISO",
-            "-EXR:DateTimeOriginal<DateTimeOriginal",
-            "-EXR:Orientation<Orientation",
-            target_file,
-        ]
-    else:
-        # For TIFF, copy all EXIF data (PTGui reads TIFF EXIF natively)
-        exiftool_cmd = [
-            config.exiftool,
-            "-overwrite_original",
-            "-m",
-            "-TagsFromFile",
-            source_file,
-            # Copy all EXIF, IPTC, and XMP
-            "-all:all",
-            # Preserve critical PTGui fields explicitly
-            "-Make",
-            "-Model",
-            "-LensModel",
-            "-FocalLength",
-            "-FocalLengthIn35mmFormat",
-            "-ExposureTime",
-            "-FNumber",
-            "-ISO",
-            "-DateTimeOriginal",
-            # Keep TIFF pixels in canonical orientation for Step2/3 consumers.
-            "-Orientation#=1",
-            target_file,
-        ]
+    # For TIFF, copy all EXIF data (PTGui reads TIFF EXIF natively)
+    exiftool_cmd = [
+        config.exiftool,
+        "-overwrite_original",
+        "-m",
+        "-TagsFromFile",
+        source_file,
+        # Copy all EXIF, IPTC, and XMP
+        "-all:all",
+        # Preserve critical PTGui fields explicitly
+        "-Make",
+        "-Model",
+        "-LensModel",
+        "-FocalLength",
+        "-FocalLengthIn35mmFormat",
+        "-ExposureTime",
+        "-FNumber",
+        "-ISO",
+        "-DateTimeOriginal",
+        # Keep TIFF pixels in canonical orientation for Step2/3 consumers.
+        "-Orientation#=1",
+        target_file,
+    ]
     try:
         logging.info(f"Running exiftool: {' '.join(map(str, exiftool_cmd))}")
         process = subprocess.run(
