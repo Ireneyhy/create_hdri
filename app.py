@@ -150,6 +150,12 @@ def write_text_report(report_path, content):
     return report_path
 
 
+def _sanitize_report_name(text):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text or "").strip())
+    safe = safe.strip("._-")
+    return safe or "report"
+
+
 def derive_auto_report_markdown_path(sequence_buckets, fallback_dir=None):
     root_dir = derive_hdri_root_dir() or Path(fallback_dir or Path.cwd())
     root_dir = Path(root_dir)
@@ -519,6 +525,88 @@ class WorkerThread(QThread):
             branch = "└─" if idx == len(assets) - 1 else "├─"
             lines.append(f"{asset_indent}{branch} {label}: {value}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _should_write_shot_report(entry):
+        final_status = str(entry.get("final_status") or "").strip()
+        chart_status = str(entry.get("chart_stitch") or "").strip()
+        return not (final_status == "COMPOSED" and chart_status == "STITCHED")
+
+    @staticmethod
+    def _format_status_markdown(status_text):
+        status = str(status_text or "").strip() or "-"
+        if status in {"COMPOSED", "STITCHED"}:
+            return f"🟢 **{status}**"
+        return f"`{status}`"
+
+    def _derive_shot_report_markdown_path(self, entry, fallback_dir=None):
+        root_dir = derive_hdri_root_dir() or Path(fallback_dir or self.dng_dir or Path.cwd())
+        root_dir = Path(root_dir)
+
+        bucket = str(entry.get("sequence_bucket") or "").strip()
+        if bucket:
+            bucket_name = _sanitize_report_name(bucket)
+            filename = f"{bucket_name}.md"
+        else:
+            filename = f"{_sanitize_report_name(self._entry_tree_label(entry)) or 'shot'}.md"
+        return root_dir / filename
+
+    def _build_shot_report_markdown(self, entry):
+        lines = [
+            "# CHJ2 Shot Report",
+            "",
+            f"- Generated: {datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"- Sequence Bucket: {entry.get('sequence_bucket', '(unknown)') or '(unknown)'}",
+            f"- Shot: `{self._entry_tree_label(entry)}`",
+            f"- Final Composite: {self._format_status_markdown(entry.get('final_status', '-') or '-')}",
+            f"- Chart Stitch: {self._format_status_markdown(entry.get('chart_stitch', '-') or '-')}",
+            "",
+            "## ステータス説明",
+            "",
+            "- `COMPOSED`: final composite が正常に実行され、最終 EXR 群の出力まで完了した状態です。",
+            "- `FAILED`: final composite は実行したものの、Nuke 合成または出力処理で失敗した状態です。",
+            "- `SKIPPED`: 対象ショットは認識されたものの、normal/sun ペア不足などで final composite を実行していない状態です。",
+            "- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。",
+            "- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。",
+            "- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。",
+            "- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、角度検出失敗や対応する `_bracket` 不足などで chart stitch を見送った状態です。",
+            "",
+            "## Assets",
+            "",
+            "```text",
+            self._build_report_asset_tree(entry),
+            "```",
+            "",
+        ]
+
+        detail = str(entry.get("detail") or "").strip()
+        chart_detail = str(entry.get("chart_detail") or "").strip()
+        if detail or chart_detail:
+            lines.append("## Notes")
+            lines.append("")
+            if detail:
+                lines.append(f"- Detail: {detail}")
+            if chart_detail and str(entry.get("chart_stitch") or "").strip() == "SKIPPED":
+                lines.append(f"- Chart Detail: {chart_detail}")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def _write_shot_reports(self, report_entries, *, fallback_dir=None):
+        report_paths = []
+        for entry in report_entries or []:
+            if not self._should_write_shot_report(entry):
+                continue
+            report_path = self._derive_shot_report_markdown_path(entry, fallback_dir=fallback_dir)
+            report_text = self._build_shot_report_markdown(entry)
+            write_text_report(report_path, report_text)
+            self.progress_update.emit(f"  Auto composite report: {report_path}")
+            report_paths.append(report_path)
+
+        if not report_paths:
+            return None
+        if len(report_paths) == 1:
+            return str(report_paths[0])
+        return f"{len(report_paths)} reports in {report_paths[0].parent}"
 
     def _build_auto_report_markdown(self, report_entries, *, fallback_bucket=None):
         grouped = {}
@@ -1741,18 +1829,10 @@ class WorkerThread(QThread):
                     "detail": "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
                     "output_dir": "",
                 })
-            report_buckets = [
-                entry.get("sequence_bucket")
-                for entry in report_entries
-                if str(entry.get("sequence_bucket") or "").strip()
-            ]
-            report_path = derive_auto_report_markdown_path(
-                report_buckets or [fallback_bucket],
-                fallback_dir=self.dng_dir,
+            report_path = self._write_shot_reports(
+                report_entries,
+                fallback_dir=derive_hdri_root_dir() or self.dng_dir,
             )
-            report_text = self._build_auto_report_markdown(report_entries, fallback_bucket=fallback_bucket)
-            write_text_report(report_path, report_text)
-            self.progress_update.emit(f"  Auto composite report: {report_path}")
             return False, "Step 4(auto) failed: _bracket / _bracket_sun の Step3 EXR ペアが見つかりません。", report_path
 
         if ignored_non_bracket > 0:
@@ -1837,20 +1917,10 @@ class WorkerThread(QThread):
                     "output_dir": self._compact_report_path(output_dir),
                 })
 
-        report_path = derive_auto_report_markdown_path(
-            [
-                entry.get("sequence_bucket")
-                for entry in report_entries
-                if str(entry.get("sequence_bucket") or "").strip()
-            ] or [derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None],
-            fallback_dir=(report_dir or self.dng_dir),
-        )
-        report_text = self._build_auto_report_markdown(
+        report_path = self._write_shot_reports(
             report_entries,
-            fallback_bucket=derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None,
+            fallback_dir=(derive_hdri_root_dir() or report_dir or self.dng_dir),
         )
-        write_text_report(report_path, report_text)
-        self.progress_update.emit(f"  Auto composite report: {report_path}")
 
         if failed_count > 0:
             msg = (
