@@ -7,10 +7,8 @@ import os
 import re
 import shutil
 import subprocess
-import zipfile
 from datetime import datetime
 from pathlib import Path
-from xml.sax.saxutils import escape as xml_escape
 
 # Add pipeline packages path to sys.path if it exists
 if "K_PIPELINE_PACKAGES_PATH" in os.environ:
@@ -73,32 +71,47 @@ def derive_step4_output_dir_from_normal_exr(normal_exr_path):
     if not k_show:
         return None
 
-    parts = [str(p).strip() for p in normal_path.parts if str(p).strip()]
+    sequence_bucket = derive_sequence_bucket_from_path(normal_path)
+    if not sequence_bucket:
+        return None
+    return Path(k_show) / "Hdris" / sequence_bucket
+
+
+def derive_hdri_root_dir():
+    k_show = str(os.environ.get("K_SHOW", "") or "").strip()
+    if not k_show:
+        return None
+    return Path(k_show) / "Hdris"
+
+
+def derive_sequence_name_from_path(path_value):
+    path_obj = Path(str(path_value or "").strip())
+    if not str(path_obj):
+        return None
+
+    parts = [str(p).strip() for p in path_obj.parts if str(p).strip()]
     lower_parts = [p.lower() for p in parts]
 
-    sequence_name = None
     if "hdr" in lower_parts:
         idx = lower_parts.index("hdr")
         if idx + 1 < len(parts):
             candidate = parts[idx + 1]
             if "_" in candidate:
-                sequence_name = candidate
+                return candidate
 
-    # Fallback for legacy/atypical paths not rooted at ".../HDR/<show_seq>/...".
-    if not sequence_name:
-        for part in parts:
-            text = str(part).strip()
-            if re.match(r"^[A-Za-z0-9]+_[0-9]{4}-.+$", text):
-                sequence_name = text
-                break
+    for part in parts:
+        text = str(part).strip()
+        if re.match(r"^[A-Za-z0-9]+_[0-9]{4}-.+$", text):
+            return text
+    return None
+
+
+def derive_sequence_bucket_from_path(path_value):
+    sequence_name = derive_sequence_name_from_path(path_value)
     if not sequence_name:
         return None
-
-    # CHJ2_2015-16 -> 2015-16, CHJ2_2015-EX013 -> 2015-EX013
     sequence_bucket = sequence_name.split("_", 1)[1] if "_" in sequence_name else sequence_name
-    if not sequence_bucket:
-        return None
-    return Path(k_show) / "Hdris" / sequence_bucket
+    return sequence_bucket or None
 
 
 def _parse_nuke_display_version(version_name):
@@ -128,111 +141,38 @@ def select_preferred_nuke_version(nuke_versions):
     return best_display, best_exe
 
 
-def _xlsx_col_name(col_index_1_based):
-    n = int(col_index_1_based)
-    chars = []
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        chars.append(chr(ord("A") + rem))
-    return "".join(reversed(chars)) or "A"
-
-
-def write_simple_xlsx(report_path, headers, rows):
-    """Write a minimal single-sheet .xlsx without third-party dependencies."""
+def write_text_report(report_path, content):
+    """Write a UTF-8 text report."""
     report_path = Path(report_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-
-    table = [list(headers or [])] + [list(row) for row in (rows or [])]
-    max_cols = max((len(r) for r in table), default=1)
-    max_rows = max(len(table), 1)
-    dim_ref = f"A1:{_xlsx_col_name(max_cols)}{max_rows}"
-
-    row_xml = []
-    for ridx, row in enumerate(table, start=1):
-        cells = []
-        for cidx in range(1, max_cols + 1):
-            value = row[cidx - 1] if cidx - 1 < len(row) else ""
-            text = "" if value is None else str(value)
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
-            ref = f"{_xlsx_col_name(cidx)}{ridx}"
-            cells.append(
-                f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(text)}</t></is></c>'
-            )
-        row_xml.append(f'<row r="{ridx}">{"".join(cells)}</row>')
-
-    sheet_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<dimension ref="{dim_ref}"/>'
-        "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>"
-        "<sheetFormatPr defaultRowHeight=\"15\"/>"
-        f"<sheetData>{''.join(row_xml)}</sheetData>"
-        "</worksheet>"
-    )
-
-    workbook_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        '<sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>'
-        "</workbook>"
-    )
-
-    content_types_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/xl/workbook.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        '<Override PartName="/xl/worksheets/sheet1.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        '<Override PartName="/xl/styles.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-        "</Types>"
-    )
-
-    rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
-        'Target="xl/workbook.xml"/>'
-        "</Relationships>"
-    )
-
-    workbook_rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-        'Target="worksheets/sheet1.xml"/>'
-        '<Relationship Id="rId2" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
-        'Target="styles.xml"/>'
-        "</Relationships>"
-    )
-
-    styles_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
-        "<fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills>"
-        "<borders count=\"1\"><border/></borders>"
-        "<cellStyleXfs count=\"1\"><xf/></cellStyleXfs>"
-        "<cellXfs count=\"1\"><xf xfId=\"0\"/></cellXfs>"
-        "</styleSheet>"
-    )
-
-    with zipfile.ZipFile(report_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types_xml)
-        zf.writestr("_rels/.rels", rels_xml)
-        zf.writestr("xl/workbook.xml", workbook_xml)
-        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
-        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-        zf.writestr("xl/styles.xml", styles_xml)
-
+    text = str(content or "").replace("\r\n", "\n").replace("\r", "\n")
+    report_path.write_text(text, encoding="utf-8")
     return report_path
+
+
+def derive_auto_report_markdown_path(sequence_buckets, fallback_dir=None):
+    root_dir = derive_hdri_root_dir() or Path(fallback_dir or Path.cwd())
+    root_dir = Path(root_dir)
+
+    buckets = []
+    for bucket in sequence_buckets or []:
+        text = str(bucket or "").strip()
+        if text and text not in buckets:
+            buckets.append(text)
+
+    if len(buckets) == 1:
+        filename = f"{buckets[0]}.md"
+    elif len(buckets) > 1:
+        user_name = (
+            str(os.environ.get("USER") or "").strip()
+            or str(os.environ.get("USERNAME") or "").strip()
+            or "unknown_user"
+        )
+        user_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", user_name).strip("._-") or "unknown_user"
+        filename = f"{user_name}_{datetime.now():%Y%m%d_%H%M%S}.md"
+    else:
+        filename = "chj2_auto_composite_report.md"
+    return root_dir / filename
 
 
 class WorkerThread(QThread):
@@ -260,7 +200,6 @@ class WorkerThread(QThread):
         run_step4=False,
         auto_step4_chj2=False,
         chj2_mode=False,
-        write_xlsx_report=False,
         delete_step1_after_step2=False,
         step1_nuke_exe=None,
         step1_nuke_render_enabled=False,
@@ -301,7 +240,6 @@ class WorkerThread(QThread):
         self.run_step4 = run_step4
         self.auto_step4_chj2 = bool(auto_step4_chj2)
         self.chj2_mode = bool(chj2_mode)
-        self.write_xlsx_report = bool(write_xlsx_report)
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
         self.step1_nuke_exe = Path(step1_nuke_exe) if step1_nuke_exe else None
@@ -487,8 +425,212 @@ class WorkerThread(QThread):
                 continue
             if chart_as_bracket and lower.endswith("_chart"):
                 text = f"{text[:-len('_chart')]}_bracket"
+            text = self._normalize_pair_part(text)
             key_parts.append(text)
-        return "/".join(key_parts).lower()
+        return "/".join(key_parts).strip("/")
+
+    @staticmethod
+    def _format_report_tree_from_key(pair_key):
+        parts = [str(p).strip() for p in str(pair_key or "").replace("\\", "/").split("/") if str(p).strip()]
+        if not parts:
+            return ""
+
+        if re.match(r"^[A-Za-z0-9]+_[0-9]{4}-.+$", parts[0]):
+            parts = parts[1:] or parts
+
+        lines = []
+        for idx, part in enumerate(parts):
+            if idx == 0:
+                lines.append(part)
+            else:
+                lines.append(f"{'  ' * (idx - 1)}└─ {part}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _compact_report_path(path_value):
+        text = str(path_value or "").strip()
+        if not text:
+            return ""
+
+        path_obj = Path(text)
+        k_show = str(os.environ.get("K_SHOW", "") or "").strip()
+        if k_show:
+            try:
+                rel = path_obj.relative_to(Path(k_show))
+                return str(rel).replace("\\", "/")
+            except Exception:
+                pass
+
+        parts = WorkerThread._parts_after_hdr(path_obj)
+        if parts and list(parts) != list(path_obj.parts):
+            return "/".join(str(p) for p in parts)
+
+        tail = [str(p) for p in path_obj.parts if str(p).strip()]
+        if len(tail) > 4:
+            tail = tail[-4:]
+        return "/".join(tail) if tail else text
+
+    def _format_chart_report_status(self, chart_info):
+        if not chart_info:
+            return "NO _chart", ""
+
+        status = str(chart_info.get("status") or "").strip().upper() or "UNKNOWN"
+        detail = str(chart_info.get("detail") or "").strip()
+        if status == "STITCHED":
+            return "STITCHED", self._compact_report_path(detail)
+        if status == "SKIPPED":
+            return "SKIPPED", detail
+        return status, detail
+
+    @staticmethod
+    def _entry_tree_label(entry):
+        pair_key = str(entry.get("pair_key") or "").strip()
+        if pair_key:
+            return pair_key
+        tree_text = str(entry.get("tree") or "").strip()
+        if not tree_text:
+            return "(unknown)"
+        return tree_text.replace("\n", " / ")
+
+    def _build_report_asset_tree(self, entry):
+        base_tree = str(entry.get("tree") or "").strip() or "(unknown)"
+        lines = base_tree.splitlines()
+        depth = max(len(lines) - 1, 0)
+        asset_indent = "  " * depth
+
+        assets = []
+        normal_exr = str(entry.get("normal_exr") or "").strip()
+        sun_exr = str(entry.get("sun_exr") or "").strip()
+        if normal_exr:
+            assets.append(("normal", normal_exr))
+        if sun_exr:
+            assets.append(("sun", sun_exr))
+
+        chart_status = str(entry.get("chart_stitch") or "").strip()
+        chart_detail = str(entry.get("chart_detail") or "").strip()
+        if chart_status == "STITCHED" and chart_detail:
+            assets.append(("chart", chart_detail))
+
+        output_dir = str(entry.get("output_dir") or "").strip()
+        if output_dir:
+            assets.append(("output", output_dir))
+
+        for idx, (label, value) in enumerate(assets):
+            branch = "└─" if idx == len(assets) - 1 else "├─"
+            lines.append(f"{asset_indent}{branch} {label}: {value}")
+        return "\n".join(lines)
+
+    def _build_auto_report_markdown(self, report_entries, *, fallback_bucket=None):
+        grouped = {}
+        for entry in report_entries or []:
+            bucket = str(entry.get("sequence_bucket") or fallback_bucket or "(unknown)").strip() or "(unknown)"
+            grouped.setdefault(bucket, []).append(entry)
+
+        all_entries = []
+        for bucket in sorted(grouped.keys()):
+            bucket_entries = sorted(grouped[bucket], key=lambda item: str(item.get("pair_key") or ""))
+            all_entries.extend(bucket_entries)
+
+        final_counts = {}
+        chart_counts = {}
+        for entry in all_entries:
+            final_status = str(entry.get("final_status") or "UNKNOWN").strip() or "UNKNOWN"
+            chart_status = str(entry.get("chart_stitch") or "UNKNOWN").strip() or "UNKNOWN"
+            final_counts[final_status] = final_counts.get(final_status, 0) + 1
+            chart_counts[chart_status] = chart_counts.get(chart_status, 0) + 1
+
+        issue_entries = [
+            entry for entry in all_entries
+            if str(entry.get("final_status") or "").strip() in {"FAILED", "SKIPPED", "NO_PAIR"}
+            or str(entry.get("chart_stitch") or "").strip() == "SKIPPED"
+        ]
+
+        lines = [
+            "# CHJ2 Auto Composite Report",
+            "",
+            f"- Generated: {datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"- Sequence Buckets: {', '.join(sorted(grouped.keys())) if grouped else (fallback_bucket or '(unknown)')}",
+            f"- Shots: {len(all_entries)}",
+            (
+                "- Final Composite Summary: "
+                f"COMPOSED={final_counts.get('COMPOSED', 0)}, "
+                f"FAILED={final_counts.get('FAILED', 0)}, "
+                f"SKIPPED={final_counts.get('SKIPPED', 0)}, "
+                f"NO_PAIR={final_counts.get('NO_PAIR', 0)}"
+            ),
+            (
+                "- Chart Stitch Summary: "
+                f"STITCHED={chart_counts.get('STITCHED', 0)}, "
+                f"SKIPPED={chart_counts.get('SKIPPED', 0)}, "
+                f"NO _chart={chart_counts.get('NO _chart', 0)}"
+            ),
+            "",
+        ]
+
+        lines.append("## ステータス説明")
+        lines.append("")
+        lines.append("- `COMPOSED`: final composite が正常に実行され、最終 EXR 群の出力まで完了した状態です。")
+        lines.append("- `FAILED`: final composite は実行したものの、Nuke 合成または出力処理で失敗した状態です。")
+        lines.append("- `SKIPPED`: 対象ショットは認識されたものの、normal/sun ペア不足などで final composite を実行していない状態です。")
+        lines.append("- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。")
+        lines.append("- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。")
+        lines.append("- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。")
+        lines.append("- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、角度検出失敗や対応する `_bracket` 不足などで chart stitch を見送った状態です。")
+        lines.append("")
+
+        lines.append("## Failures and Warnings")
+        lines.append("")
+        if issue_entries:
+            for entry in issue_entries:
+                lines.append(f"- Shot: `{self._entry_tree_label(entry)}`")
+                lines.append(f"  Final: `{entry.get('final_status', '-') or '-'}`")
+                lines.append(f"  Chart: `{entry.get('chart_stitch', '-') or '-'}`")
+                detail = str(entry.get("detail") or "").strip()
+                if detail:
+                    lines.append(f"  Detail: {detail}")
+                chart_detail = str(entry.get("chart_detail") or "").strip()
+                if chart_detail and str(entry.get("chart_stitch") or "").strip() == "SKIPPED":
+                    lines.append(f"  Chart Detail: {chart_detail}")
+        else:
+            lines.append("- None")
+        lines.append("")
+
+        lines.append("## Processed Shots")
+        lines.append("")
+        for bucket in sorted(grouped.keys()):
+            lines.append(f"### {bucket}")
+            lines.append("")
+            entries = sorted(grouped[bucket], key=lambda item: str(item.get("pair_key") or ""))
+            bucket_final = {}
+            bucket_chart = {}
+            for entry in entries:
+                bucket_final[entry.get("final_status")] = bucket_final.get(entry.get("final_status"), 0) + 1
+                bucket_chart[entry.get("chart_stitch")] = bucket_chart.get(entry.get("chart_stitch"), 0) + 1
+            lines.append(
+                "Summary: "
+                f"shots={len(entries)}, "
+                f"composed={bucket_final.get('COMPOSED', 0)}, "
+                f"failed={bucket_final.get('FAILED', 0)}, "
+                f"skipped={bucket_final.get('SKIPPED', 0)}, "
+                f"no_pair={bucket_final.get('NO_PAIR', 0)}, "
+                f"chart_stitched={bucket_chart.get('STITCHED', 0)}, "
+                f"chart_skipped={bucket_chart.get('SKIPPED', 0)}"
+            )
+            lines.append("")
+            for entry in entries:
+                lines.append(
+                    f"- `{entry.get('final_status', '-') or '-'}` | "
+                    f"chart `{entry.get('chart_stitch', '-') or '-'}` | "
+                    f"`{self._entry_tree_label(entry)}`"
+                )
+                lines.append("```text")
+                lines.append(self._build_report_asset_tree(entry))
+                lines.append("```")
+                detail = str(entry.get("detail", "") or "").strip()
+                if detail:
+                    lines.append(f"  Detail: {detail}")
+                lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
 
     def _resolve_chart_match_image_path(self, image_path, source_hint=None):
         image_path = Path(image_path)
@@ -642,7 +784,7 @@ class WorkerThread(QThread):
         score_text = ",".join(str(int(v)) for v in best_scores)
         return best_group, f"match score mean={best_mean:.1f} second={second_mean:.1f} frames=[{score_text}]"
 
-    def _inject_chart_inputs_into_bracket_groups(
+    def _plan_chart_stitch_jobs(
         self,
         ptgui_inputs,
         ptgui_image_metadata,
@@ -651,13 +793,14 @@ class WorkerThread(QThread):
         ptgui_input_sources,
     ):
         unresolved = []
-        skipped_brackets = []  # list of (bracket_export_dir, detail) for shots skipped due to injection failure
+        skipped_charts = []  # list of (chart_export_dir, detail) for shots skipped due to planning failure
+        chart_jobs = []
         chart_export_dirs = sorted(
             [Path(export_dir) for export_dir in ptgui_inputs.keys() if self._is_chart_footage_path(export_dir)],
             key=lambda p: str(p),
         )
         if not chart_export_dirs:
-            return unresolved, skipped_brackets
+            return chart_jobs, unresolved, skipped_charts
 
         bracket_dirs_by_key = {}
         for export_dir in sorted((Path(p) for p in ptgui_inputs.keys()), key=lambda p: str(p)):
@@ -674,13 +817,14 @@ class WorkerThread(QThread):
             bracket_export_dir = bracket_dirs_by_key.get(chart_key)
             if not bracket_export_dir:
                 detail = f"bracket counterpart not found for {chart_export_dir}"
-                self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
+                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
                 unresolved.append(detail)
                 ptgui_inputs.pop(chart_export_dir, None)
                 ptgui_image_metadata.pop(chart_export_dir, None)
                 ptgui_camera_models.pop(chart_export_dir, None)
                 ptgui_input_sources.pop(chart_export_dir, None)
                 step3_export_is_sun.pop(chart_export_dir, None)
+                skipped_charts.append((chart_export_dir, detail))
                 continue
 
             chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
@@ -690,15 +834,14 @@ class WorkerThread(QThread):
                     f"expected 9 chart + 36 bracket frames for {chart_export_dir}, "
                     f"got {len(chart_inputs)} + {len(bracket_inputs)}"
                 )
-                self.progress_update.emit(f"  CHJ2 chart injection failed: {detail}")
+                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
                 unresolved.append(detail)
-                for skip_dir in (chart_export_dir, bracket_export_dir):
-                    ptgui_inputs.pop(skip_dir, None)
-                    ptgui_image_metadata.pop(skip_dir, None)
-                    ptgui_camera_models.pop(skip_dir, None)
-                    ptgui_input_sources.pop(skip_dir, None)
-                    step3_export_is_sun.pop(skip_dir, None)
-                skipped_brackets.append((bracket_export_dir, detail))
+                ptgui_inputs.pop(chart_export_dir, None)
+                ptgui_image_metadata.pop(chart_export_dir, None)
+                ptgui_camera_models.pop(chart_export_dir, None)
+                ptgui_input_sources.pop(chart_export_dir, None)
+                step3_export_is_sun.pop(chart_export_dir, None)
+                skipped_charts.append((chart_export_dir, detail))
                 continue
 
             angle_index, detail = self._detect_chart_replacement_angle(
@@ -709,33 +852,42 @@ class WorkerThread(QThread):
             )
             if angle_index is None:
                 failure_detail = f"angle detection failed for {chart_export_dir} ({detail})"
-                self.progress_update.emit(f"  CHJ2 chart injection failed: {failure_detail}")
+                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {failure_detail}")
                 unresolved.append(failure_detail)
-                for skip_dir in (chart_export_dir, bracket_export_dir):
-                    ptgui_inputs.pop(skip_dir, None)
-                    ptgui_image_metadata.pop(skip_dir, None)
-                    ptgui_camera_models.pop(skip_dir, None)
-                    ptgui_input_sources.pop(skip_dir, None)
-                    step3_export_is_sun.pop(skip_dir, None)
-                skipped_brackets.append((bracket_export_dir, failure_detail))
+                ptgui_inputs.pop(chart_export_dir, None)
+                ptgui_image_metadata.pop(chart_export_dir, None)
+                ptgui_camera_models.pop(chart_export_dir, None)
+                ptgui_input_sources.pop(chart_export_dir, None)
+                step3_export_is_sun.pop(chart_export_dir, None)
+                skipped_charts.append((chart_export_dir, failure_detail))
                 continue
 
             start = angle_index * 9
             end = start + 9
             replaced_inputs = bracket_inputs[:start] + chart_inputs + bracket_inputs[end:]
-            ptgui_inputs[bracket_export_dir] = replaced_inputs
 
             merged_metadata = dict(ptgui_image_metadata.get(bracket_export_dir, {}) or {})
             merged_metadata.update(ptgui_image_metadata.get(chart_export_dir, {}) or {})
-            ptgui_image_metadata[bracket_export_dir] = merged_metadata
 
             merged_sources = dict(ptgui_input_sources.get(bracket_export_dir, {}) or {})
             merged_sources.update(ptgui_input_sources.get(chart_export_dir, {}) or {})
-            ptgui_input_sources[bracket_export_dir] = merged_sources
 
-            chart_models = ptgui_camera_models.get(chart_export_dir)
+            merged_camera_models = set(ptgui_camera_models.get(bracket_export_dir, set()) or set())
+            chart_models = ptgui_camera_models.get(chart_export_dir, set())
             if chart_models:
-                ptgui_camera_models.setdefault(bracket_export_dir, set()).update(chart_models)
+                merged_camera_models.update(chart_models)
+
+            chart_jobs.append({
+                "pair_key": chart_key,
+                "chart_export_dir": chart_export_dir,
+                "bracket_export_dir": bracket_export_dir,
+                "inputs": replaced_inputs,
+                "image_metadata": merged_metadata,
+                "input_sources": merged_sources,
+                "camera_models": merged_camera_models,
+                "angle_index": angle_index,
+                "detail": detail,
+            })
 
             ptgui_inputs.pop(chart_export_dir, None)
             ptgui_image_metadata.pop(chart_export_dir, None)
@@ -744,11 +896,11 @@ class WorkerThread(QThread):
             step3_export_is_sun.pop(chart_export_dir, None)
 
             self.progress_update.emit(
-                "  CHJ2 chart injection: "
+                "  CHJ2 chart stitch planned: "
                 f"{chart_export_dir.parent.name} -> {bracket_export_dir.parent.name} "
                 f"angle {angle_index + 1}/4 ({detail})"
             )
-        return unresolved, skipped_brackets
+        return chart_jobs, unresolved, skipped_charts
 
     @staticmethod
     def _is_theta_z1_camera_model(model):
@@ -788,6 +940,11 @@ class WorkerThread(QThread):
         if self.ptgui_template_path and self.ptgui_template_path.is_file():
             return self.ptgui_template_path
         return None
+
+    @staticmethod
+    def _ptgui_project_path_for_export_dir(export_dir):
+        export_dir = Path(export_dir)
+        return export_dir / f"{export_dir.parent.name}.pts"
 
     @staticmethod
     def _resolve_chart_mask_for_template(template_path):
@@ -1487,9 +1644,7 @@ class WorkerThread(QThread):
 
     def _build_auto_pair_key(self, exr_path):
         batch_dir = self._step3_batch_dir_from_exr(exr_path)
-        rel_parts = self._parts_after_hdr(batch_dir)
-        normalized_parts = [self._normalize_pair_part(p) for p in rel_parts]
-        key = "/".join(normalized_parts).strip("/")
+        key = self._build_chart_pair_key(batch_dir)
         return key or str(batch_dir)
 
     def _find_latest_step3_exr_candidates(self, step3_dirs=None):
@@ -1520,7 +1675,7 @@ class WorkerThread(QThread):
                 candidates.append(exr_files[0])
         return candidates
 
-    def _run_auto_chj2_final_composite(self, step3_dirs=None):
+    def _run_auto_chj2_final_composite(self, step3_dirs=None, chart_status_by_key=None):
         nuke_exe = self._resolve_stitch_nuke_exe()
         if not nuke_exe:
             return False, "Step 4(auto) failed: Nuke 実行ファイルが見つかりません。", None
@@ -1535,6 +1690,7 @@ class WorkerThread(QThread):
         if step3_dirs is not None:
             self.progress_update.emit("  Step4 auto source: この実行で生成した Step3 出力のみを対象にします")
         exr_candidates = self._find_latest_step3_exr_candidates(step3_dirs=step3_dirs)
+        chart_status_by_key = chart_status_by_key or {}
         if not exr_candidates:
             if step3_dirs is not None:
                 return False, "Step 4(auto) failed: この実行で生成した step3_ptgui の EXR が見つかりません。", None
@@ -1556,25 +1712,47 @@ class WorkerThread(QThread):
 
         if not pairs:
             report_path = None
-            if self.write_xlsx_report:
-                report_dir = derive_step4_output_dir_from_normal_exr(exr_candidates[0]) if exr_candidates else None
-                if not report_dir:
-                    report_dir = self.dng_dir
-                report_dir = Path(report_dir)
-                report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
-                write_simple_xlsx(
-                    report_path,
-                    headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
-                    rows=[[
-                        "",
-                        "",
-                        "",
-                        str(report_dir),
-                        "NO_PAIR",
-                        "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
-                    ]],
-                )
-                self.progress_update.emit(f"  Auto composite report: {report_path}")
+            fallback_bucket = derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None
+            report_entries = []
+            for key in sorted(chart_status_by_key.keys()):
+                chart_stitch, chart_detail = self._format_chart_report_status(chart_status_by_key.get(key))
+                report_entries.append({
+                    "pair_key": key,
+                    "sequence_bucket": derive_sequence_bucket_from_path(key) or fallback_bucket,
+                    "tree": self._format_report_tree_from_key(key),
+                    "normal_exr": "",
+                    "sun_exr": "",
+                    "chart_stitch": chart_stitch,
+                    "chart_detail": chart_detail,
+                    "final_status": "NO_PAIR",
+                    "detail": "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません" + (f" | chart: {chart_detail}" if chart_detail else ""),
+                    "output_dir": "",
+                })
+            if not report_entries:
+                report_entries.append({
+                    "pair_key": "",
+                    "sequence_bucket": fallback_bucket,
+                    "tree": "(no _bracket/_bracket_sun pair found)",
+                    "normal_exr": "",
+                    "sun_exr": "",
+                    "chart_stitch": "NO _chart",
+                    "chart_detail": "",
+                    "final_status": "NO_PAIR",
+                    "detail": "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
+                    "output_dir": "",
+                })
+            report_buckets = [
+                entry.get("sequence_bucket")
+                for entry in report_entries
+                if str(entry.get("sequence_bucket") or "").strip()
+            ]
+            report_path = derive_auto_report_markdown_path(
+                report_buckets or [fallback_bucket],
+                fallback_dir=self.dng_dir,
+            )
+            report_text = self._build_auto_report_markdown(report_entries, fallback_bucket=fallback_bucket)
+            write_text_report(report_path, report_text)
+            self.progress_update.emit(f"  Auto composite report: {report_path}")
             return False, "Step 4(auto) failed: _bracket / _bracket_sun の Step3 EXR ペアが見つかりません。", report_path
 
         if ignored_non_bracket > 0:
@@ -1582,25 +1760,37 @@ class WorkerThread(QThread):
                 f"  auto pair: non-bracket Step3 EXR を {ignored_non_bracket} 件スキップしました"
             )
 
-        report_rows = []
+        report_entries = []
         composed_count = 0
         skipped_count = 0
         failed_count = 0
         report_dir = None
 
-        for key in sorted(pairs.keys()):
-            normal_exr = pairs[key].get("normal")
-            sun_exr = pairs[key].get("sun")
+        for key in sorted(set(pairs.keys()) | set(chart_status_by_key.keys())):
+            pair_slot = pairs.get(key, {})
+            normal_exr = pair_slot.get("normal")
+            sun_exr = pair_slot.get("sun")
+            sequence_bucket = (
+                derive_sequence_bucket_from_path(normal_exr)
+                or derive_sequence_bucket_from_path(sun_exr)
+                or derive_sequence_bucket_from_path(key)
+            )
+            tree_text = self._format_report_tree_from_key(key)
+            chart_stitch, chart_detail = self._format_chart_report_status(chart_status_by_key.get(key))
             if not normal_exr or not sun_exr:
                 skipped_count += 1
-                report_rows.append([
-                    key,
-                    str(normal_exr or ""),
-                    str(sun_exr or ""),
-                    "",
-                    "SKIPPED",
-                    "normal/sun のペアが同時に存在しないため未実行",
-                ])
+                report_entries.append({
+                    "pair_key": key,
+                    "sequence_bucket": sequence_bucket,
+                    "tree": tree_text,
+                    "normal_exr": self._compact_report_path(normal_exr),
+                    "sun_exr": self._compact_report_path(sun_exr),
+                    "chart_stitch": chart_stitch,
+                    "chart_detail": chart_detail,
+                    "final_status": "SKIPPED",
+                    "detail": "normal/sun のペアが同時に存在しないため未実行" + (f" | chart: {chart_detail}" if chart_detail else ""),
+                    "output_dir": "",
+                })
                 continue
 
             output_dir = derive_step4_output_dir_from_normal_exr(normal_exr)
@@ -1620,37 +1810,47 @@ class WorkerThread(QThread):
             )
             if ok:
                 composed_count += 1
-                report_rows.append([
-                    key,
-                    str(normal_exr),
-                    str(sun_exr),
-                    str(output_dir),
-                    "COMPOSED",
-                    "",
-                ])
+                report_entries.append({
+                    "pair_key": key,
+                    "sequence_bucket": sequence_bucket,
+                    "tree": tree_text,
+                    "normal_exr": self._compact_report_path(normal_exr),
+                    "sun_exr": self._compact_report_path(sun_exr),
+                    "chart_stitch": chart_stitch,
+                    "chart_detail": chart_detail,
+                    "final_status": "COMPOSED",
+                    "detail": "",
+                    "output_dir": self._compact_report_path(output_dir),
+                })
             else:
                 failed_count += 1
-                report_rows.append([
-                    key,
-                    str(normal_exr),
-                    str(sun_exr),
-                    str(output_dir),
-                    "FAILED",
-                    detail,
-                ])
+                report_entries.append({
+                    "pair_key": key,
+                    "sequence_bucket": sequence_bucket,
+                    "tree": tree_text,
+                    "normal_exr": self._compact_report_path(normal_exr),
+                    "sun_exr": self._compact_report_path(sun_exr),
+                    "chart_stitch": chart_stitch,
+                    "chart_detail": chart_detail,
+                    "final_status": "FAILED",
+                    "detail": detail + (f" | chart: {chart_detail}" if chart_detail else ""),
+                    "output_dir": self._compact_report_path(output_dir),
+                })
 
-        report_path = None
-        if self.write_xlsx_report:
-            if not report_dir:
-                report_dir = derive_step4_output_dir_from_normal_exr(self.dng_dir) or self.dng_dir
-            report_dir = Path(report_dir)
-            report_path = report_dir / f"chj2_auto_composite_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
-            write_simple_xlsx(
-                report_path,
-                headers=["Pair Key", "Normal EXR", "Sun EXR", "Output Dir", "Status", "Detail"],
-                rows=report_rows,
-            )
-            self.progress_update.emit(f"  Auto composite report: {report_path}")
+        report_path = derive_auto_report_markdown_path(
+            [
+                entry.get("sequence_bucket")
+                for entry in report_entries
+                if str(entry.get("sequence_bucket") or "").strip()
+            ] or [derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None],
+            fallback_dir=(report_dir or self.dng_dir),
+        )
+        report_text = self._build_auto_report_markdown(
+            report_entries,
+            fallback_bucket=derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None,
+        )
+        write_text_report(report_path, report_text)
+        self.progress_update.emit(f"  Auto composite report: {report_path}")
 
         if failed_count > 0:
             msg = (
@@ -2054,7 +2254,8 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"  削除件数: {step1_cleanup_count}")
 
             stitch_output_label = None
-            skipped_bracket_dirs = []
+            skipped_chart_dirs = []
+            chart_status_by_key = {}
             if self.run_step3 and self.stitch_engine == "ptgui":
                 self._check_abort()
                 self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
@@ -2064,6 +2265,7 @@ class WorkerThread(QThread):
                 ptgui_input_sources = {}
                 step3_run_export_dirs = {}
                 step3_export_is_sun = {}
+                chart_stitch_jobs = []
                 chart_relocated_outputs = []
                 chj2_skipped_non_xe5 = 0
 
@@ -2280,7 +2482,7 @@ class WorkerThread(QThread):
                         return
 
                 if ptgui_inputs:
-                    _chart_errors, skipped_bracket_dirs = self._inject_chart_inputs_into_bracket_groups(
+                    chart_stitch_jobs, _chart_errors, skipped_chart_dirs = self._plan_chart_stitch_jobs(
                         ptgui_inputs,
                         ptgui_image_metadata,
                         ptgui_camera_models,
@@ -2299,9 +2501,17 @@ class WorkerThread(QThread):
                             + "\n".join(remaining_chart_dirs[:5]),
                         )
                         return
+                    for chart_dir, reason in skipped_chart_dirs:
+                        chart_key = self._build_chart_pair_key(chart_dir, chart_as_bracket=True)
+                        if chart_key and chart_key not in chart_status_by_key:
+                            chart_status_by_key[chart_key] = {"status": "SKIPPED", "detail": reason}
+                    for chart_job in chart_stitch_jobs:
+                        chart_key = str(chart_job.get("pair_key") or "").strip()
+                        if chart_key and chart_key not in chart_status_by_key:
+                            chart_status_by_key[chart_key] = {"status": "PLANNED", "detail": ""}
 
                 if ptgui_inputs:
-                    for export_dir, inputs in ptgui_inputs.items():
+                    for export_dir, inputs in sorted(ptgui_inputs.items(), key=lambda kv: str(kv[0])):
                         self._check_abort()
                         current_step3_export_dirs.add(Path(export_dir))
                         inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
@@ -2435,13 +2645,116 @@ class WorkerThread(QThread):
                                     "  DEV mode: chart 出力は step3 フォルダに保持（移動/cleanupなし）"
                                 )
                             processed_dirs.setdefault(export_dir, export_dir)
+                if chart_stitch_jobs:
+                    default_chart_mask_template = (
+                        self.ptgui_template_override_path
+                        if self.ptgui_template_override_path and self.ptgui_template_override_path.is_file()
+                        else self._resolve_ptgui_template_for_model("X-E5", sun_merge_mode=False)
+                    )
+                    for chart_job in chart_stitch_jobs:
+                        self._check_abort()
+                        chart_key = str(chart_job.get("pair_key") or "").strip()
+                        chart_export_dir = Path(chart_job["chart_export_dir"])
+                        bracket_export_dir = Path(chart_job["bracket_export_dir"])
+                        current_step3_export_dirs.add(chart_export_dir)
+                        inputs_sorted = sorted({Path(p) for p in chart_job["inputs"]}, key=lambda p: p.name)
+                        self.progress_update.emit(f"PTGui(chart): {chart_export_dir}")
+                        self.progress_update.emit(
+                            "  CHJ2 chart source project: "
+                            f"{self._ptgui_project_path_for_export_dir(bracket_export_dir)}"
+                        )
+                        self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
+
+                        metadata_for_export = chart_job["image_metadata"]
+                        if not metadata_for_export:
+                            self.finished.emit(
+                                False,
+                                f"Step 3 failed: chart PTGui 用メタデータを注入できないため中止しました ({chart_export_dir})",
+                            )
+                            return
+                        self.progress_update.emit(
+                            f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                        )
+
+                        bracket_project_path = self._ptgui_project_path_for_export_dir(bracket_export_dir)
+                        if not bracket_project_path.is_file():
+                            detail = f"normal _bracket PTGui project not found: {bracket_project_path}"
+                            self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
+                            skipped_chart_dirs.append((chart_export_dir, detail))
+                            if chart_key:
+                                chart_status_by_key[chart_key] = {"status": "SKIPPED", "detail": detail}
+                            continue
+
+                        chart_mask_path = self._resolve_chart_mask_for_template(default_chart_mask_template)
+                        source_map_for_export = chart_job["input_sources"]
+                        chart_input_names = sorted(
+                            {
+                                Path(p).name
+                                for p in inputs_sorted
+                                if self._is_chart_footage_path(source_map_for_export.get(Path(p).name, p))
+                            }
+                        )
+                        if chart_input_names and chart_mask_path:
+                            self.progress_update.emit(
+                                f"  PTGui chart mask 使用: {chart_mask_path} ({len(chart_input_names)} files)"
+                            )
+                        elif chart_input_names:
+                            self.progress_update.emit(
+                                "  PTGui chart mask: chart inputs detected but chart.png was not found next to the normal template"
+                            )
+
+                        pre_existing_exr_names = {p.name for p in chart_export_dir.glob("*.exr")}
+                        if not run_ptgui_stitch(
+                            self.config,
+                            chart_export_dir,
+                            inputs_sorted,
+                            output_ext="exr",
+                            project_template=bracket_project_path,
+                            should_abort=self.is_aborted,
+                            image_metadata_by_filename=metadata_for_export,
+                            mask_bitmap_path=chart_mask_path,
+                            mask_target_filenames=chart_input_names,
+                            prevent_overwrite=allow_direct_step3,
+                        ):
+                            if self.is_aborted():
+                                raise InterruptedError("Cancelled by user")
+                            self.finished.emit(False, f"PTGui chart stitch failed: {chart_export_dir}")
+                            return
+
+                        if not self.is_dev_session:
+                            relocated_chart = self._relocate_chart_step3_exr(
+                                chart_export_dir,
+                                inputs_sorted,
+                                pre_existing_exr_names,
+                            )
+                            if not relocated_chart:
+                                self.finished.emit(
+                                    False,
+                                    f"Step 3 failed: chart 出力の EXR を K_SHOW/Hdris に配置できませんでした ({chart_export_dir})",
+                                )
+                                return
+                            chart_relocated_outputs.append(relocated_chart)
+                            processed_dirs.setdefault(relocated_chart, relocated_chart.parent)
+                            if chart_key:
+                                chart_status_by_key[chart_key] = {
+                                    "status": "STITCHED",
+                                    "detail": str(relocated_chart),
+                                }
+                        else:
+                            self.progress_update.emit(
+                                "  DEV mode: chart 出力は step3 フォルダに保持（移動/cleanupなし）"
+                            )
+                            processed_dirs.setdefault(chart_export_dir, chart_export_dir)
+                            if chart_key:
+                                chart_status_by_key[chart_key] = {
+                                    "status": "STITCHED",
+                                    "detail": str(chart_export_dir),
+                                }
                 self.progress_update.emit("✓ PTGui スティッチ完了")
                 if chart_relocated_outputs:
                     stitch_output_label = "PTGui スティッチ（chart→K_SHOW/Hdris へ移動）"
                 else:
-                    if self.is_dev_session and any(
-                        self._is_chart_footage_path(p) for p in ptgui_inputs.keys()
-                    ):
+                    if self.is_dev_session and chart_stitch_jobs:
                         stitch_output_label = "PTGui スティッチ（chart は DEV mode のため step3 に保持）"
                     else:
                         stitch_output_label = "PTGui スティッチ"
@@ -2509,7 +2822,8 @@ class WorkerThread(QThread):
             if self.run_step4 and self.auto_step4_chj2:
                 step3_dirs_for_auto = sorted(current_step3_export_dirs, key=lambda p: str(p))
                 ok_auto, auto_msg, auto_report_path = self._run_auto_chj2_final_composite(
-                    step3_dirs=step3_dirs_for_auto
+                    step3_dirs=step3_dirs_for_auto,
+                    chart_status_by_key=chart_status_by_key,
                 )
                 if not ok_auto:
                     report_suffix = f"\nReport: {auto_report_path}" if auto_report_path else ""
@@ -2566,19 +2880,19 @@ class WorkerThread(QThread):
             if step1_cleanup_count:
                 output_lines.append(f"  - Step1 TIFF cleanup ({step1_cleanup_count} files deleted)")
 
-            if skipped_bracket_dirs:
+            if skipped_chart_dirs:
                 self.progress_update.emit(
-                    "\n[警告] 以下のショットは角度検出に失敗したためスキップされました。手動でスティッチしてください："
+                    "\n[警告] 以下の chart ショットは CHJ2 chart stitch をスキップしました。必要なら手動で確認してください："
                 )
-                for bracket_dir, reason in skipped_bracket_dirs:
-                    self.progress_update.emit(f"  - {Path(bracket_dir).parent.name}: {reason}")
+                for chart_dir, reason in skipped_chart_dirs:
+                    self.progress_update.emit(f"  - {Path(chart_dir).parent.name}: {reason}")
 
             self.progress_update.emit("\n✓ 処理完了")
 
-            if skipped_bracket_dirs:
-                output_lines.append("[警告] 以下のショットは角度検出に失敗したためスキップされました。手動でスティッチしてください：")
-                for bracket_dir, reason in skipped_bracket_dirs:
-                    output_lines.append(f"  - {Path(bracket_dir).parent.name}: {reason}")
+            if skipped_chart_dirs:
+                output_lines.append("[警告] 以下の chart ショットは CHJ2 chart stitch をスキップしました。必要なら手動で確認してください：")
+                for chart_dir, reason in skipped_chart_dirs:
+                    output_lines.append(f"  - {Path(chart_dir).parent.name}: {reason}")
 
             result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
             self.finished.emit(True, result_msg)
@@ -2948,10 +3262,6 @@ class MainWindow(QMainWindow):
         final_output_layout.addWidget(self.final_output_dir_input)
         final_output_layout.addWidget(self.final_output_dir_browse_btn)
         step4_layout.addLayout(final_output_layout)
-
-        self.enable_xlsx_report_checkbox = QCheckBox("Auto composite report (XLSX) を出力")
-        self.enable_xlsx_report_checkbox.setChecked(False)
-        step4_layout.addWidget(self.enable_xlsx_report_checkbox)
 
         self.final_note_label = QLabel("※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。")
         self.final_note_label.setWordWrap(True)
@@ -3581,7 +3891,7 @@ class MainWindow(QMainWindow):
         if step4_auto_mode:
             self.final_note_label.setText(
                 "※ CHJ2 自動最終合成: Step3 の *_bracket / *_bracket_sun を自動ペア化して "
-                "master/4k/2k/1k EXR を出力し、Excel レポートを保存します。"
+                "master/4k/2k/1k EXR を出力し、Markdown レポートを保存します。"
             )
         else:
             self.final_note_label.setText(
@@ -4093,7 +4403,6 @@ class MainWindow(QMainWindow):
             run_step4=run_step4,
             auto_step4_chj2=auto_step4_chj2,
             chj2_mode=chj2_mode,
-            write_xlsx_report=self.enable_xlsx_report_checkbox.isChecked(),
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
             step1_nuke_exe=step1_nuke_exe,
             step1_nuke_render_enabled=step1_nuke_render_enabled,
