@@ -360,6 +360,10 @@ class WorkerThread(QThread):
             import time
             time.sleep(0.01)  # 10ms delay between signals
 
+    def _emit_progress_log(self, message):
+        self.safe_emit(self.progress_update, message)
+        logging.info(str(message).rstrip())
+
     def _emit_darktable_unc_warning_once(self, message):
         if self._darktable_unc_warning_shown:
             return
@@ -569,7 +573,8 @@ class WorkerThread(QThread):
             "- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。",
             "- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。",
             "- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。",
-            "- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、角度検出失敗や対応する `_bracket` 不足などで chart stitch を見送った状態です。",
+            "- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。",
+            "- `FAILED` (`Chart Stitch`): `_bracket` 対応なし・フレーム数不足・PTGuiプロジェクト未生成など、chart stitch の準備段階で失敗した状態です。",
             "",
             "## Assets",
             "",
@@ -586,7 +591,7 @@ class WorkerThread(QThread):
             lines.append("")
             if detail:
                 lines.append(f"- Detail: {detail}")
-            if chart_detail and str(entry.get("chart_stitch") or "").strip() == "SKIPPED":
+            if chart_detail and str(entry.get("chart_stitch") or "").strip() in {"SKIPPED", "FAILED"}:
                 lines.append(f"- Chart Detail: {chart_detail}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
@@ -630,7 +635,7 @@ class WorkerThread(QThread):
         issue_entries = [
             entry for entry in all_entries
             if str(entry.get("final_status") or "").strip() in {"FAILED", "SKIPPED", "NO_PAIR"}
-            or str(entry.get("chart_stitch") or "").strip() == "SKIPPED"
+            or str(entry.get("chart_stitch") or "").strip() in {"SKIPPED", "FAILED"}
         ]
 
         lines = [
@@ -650,6 +655,7 @@ class WorkerThread(QThread):
                 "- Chart Stitch Summary: "
                 f"STITCHED={chart_counts.get('STITCHED', 0)}, "
                 f"SKIPPED={chart_counts.get('SKIPPED', 0)}, "
+                f"FAILED={chart_counts.get('FAILED', 0)}, "
                 f"NO _chart={chart_counts.get('NO _chart', 0)}"
             ),
             "",
@@ -663,7 +669,8 @@ class WorkerThread(QThread):
         lines.append("- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。")
         lines.append("- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。")
         lines.append("- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。")
-        lines.append("- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、角度検出失敗や対応する `_bracket` 不足などで chart stitch を見送った状態です。")
+        lines.append("- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。")
+        lines.append("- `FAILED` (`Chart Stitch`): `_bracket` 対応なし・フレーム数不足・PTGuiプロジェクト未生成など、chart stitch の準備段階で失敗した状態です。")
         lines.append("")
 
         lines.append("## Failures and Warnings")
@@ -677,7 +684,7 @@ class WorkerThread(QThread):
                 if detail:
                     lines.append(f"  Detail: {detail}")
                 chart_detail = str(entry.get("chart_detail") or "").strip()
-                if chart_detail and str(entry.get("chart_stitch") or "").strip() == "SKIPPED":
+                if chart_detail and str(entry.get("chart_stitch") or "").strip() in {"SKIPPED", "FAILED"}:
                     lines.append(f"  Chart Detail: {chart_detail}")
         else:
             lines.append("- None")
@@ -702,7 +709,8 @@ class WorkerThread(QThread):
                 f"skipped={bucket_final.get('SKIPPED', 0)}, "
                 f"no_pair={bucket_final.get('NO_PAIR', 0)}, "
                 f"chart_stitched={bucket_chart.get('STITCHED', 0)}, "
-                f"chart_skipped={bucket_chart.get('SKIPPED', 0)}"
+                f"chart_skipped={bucket_chart.get('SKIPPED', 0)}, "
+                f"chart_failed={bucket_chart.get('FAILED', 0)}"
             )
             lines.append("")
             for entry in entries:
@@ -905,14 +913,14 @@ class WorkerThread(QThread):
             bracket_export_dir = bracket_dirs_by_key.get(chart_key)
             if not bracket_export_dir:
                 detail = f"bracket counterpart not found for {chart_export_dir}"
-                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
+                self._emit_progress_log(f"  CHJ2 chart stitch skipped: {detail}")
                 unresolved.append(detail)
                 ptgui_inputs.pop(chart_export_dir, None)
                 ptgui_image_metadata.pop(chart_export_dir, None)
                 ptgui_camera_models.pop(chart_export_dir, None)
                 ptgui_input_sources.pop(chart_export_dir, None)
                 step3_export_is_sun.pop(chart_export_dir, None)
-                skipped_charts.append((chart_export_dir, detail))
+                skipped_charts.append((chart_export_dir, detail, "FAILED"))
                 continue
 
             chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
@@ -922,14 +930,14 @@ class WorkerThread(QThread):
                     f"expected 9 chart + 36 bracket frames for {chart_export_dir}, "
                     f"got {len(chart_inputs)} + {len(bracket_inputs)}"
                 )
-                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
+                self._emit_progress_log(f"  CHJ2 chart stitch skipped: {detail}")
                 unresolved.append(detail)
                 ptgui_inputs.pop(chart_export_dir, None)
                 ptgui_image_metadata.pop(chart_export_dir, None)
                 ptgui_camera_models.pop(chart_export_dir, None)
                 ptgui_input_sources.pop(chart_export_dir, None)
                 step3_export_is_sun.pop(chart_export_dir, None)
-                skipped_charts.append((chart_export_dir, detail))
+                skipped_charts.append((chart_export_dir, detail, "FAILED"))
                 continue
 
             angle_index, detail = self._detect_chart_replacement_angle(
@@ -940,14 +948,14 @@ class WorkerThread(QThread):
             )
             if angle_index is None:
                 failure_detail = f"angle detection failed for {chart_export_dir} ({detail})"
-                self.progress_update.emit(f"  CHJ2 chart stitch skipped: {failure_detail}")
+                self._emit_progress_log(f"  CHJ2 chart stitch skipped: {failure_detail}")
                 unresolved.append(failure_detail)
                 ptgui_inputs.pop(chart_export_dir, None)
                 ptgui_image_metadata.pop(chart_export_dir, None)
                 ptgui_camera_models.pop(chart_export_dir, None)
                 ptgui_input_sources.pop(chart_export_dir, None)
                 step3_export_is_sun.pop(chart_export_dir, None)
-                skipped_charts.append((chart_export_dir, failure_detail))
+                skipped_charts.append((chart_export_dir, failure_detail, "SKIPPED"))
                 continue
 
             start = angle_index * 9
@@ -983,7 +991,7 @@ class WorkerThread(QThread):
             ptgui_input_sources.pop(chart_export_dir, None)
             step3_export_is_sun.pop(chart_export_dir, None)
 
-            self.progress_update.emit(
+            self._emit_progress_log(
                 "  CHJ2 chart stitch planned: "
                 f"{chart_export_dir.parent.name} -> {bracket_export_dir.parent.name} "
                 f"angle {angle_index + 1}/4 ({detail})"
@@ -2571,10 +2579,10 @@ class WorkerThread(QThread):
                             + "\n".join(remaining_chart_dirs[:5]),
                         )
                         return
-                    for chart_dir, reason in skipped_chart_dirs:
+                    for chart_dir, reason, stitch_status in skipped_chart_dirs:
                         chart_key = self._build_chart_pair_key(chart_dir, chart_as_bracket=True)
                         if chart_key and chart_key not in chart_status_by_key:
-                            chart_status_by_key[chart_key] = {"status": "SKIPPED", "detail": reason}
+                            chart_status_by_key[chart_key] = {"status": stitch_status, "detail": reason}
                     for chart_job in chart_stitch_jobs:
                         chart_key = str(chart_job.get("pair_key") or "").strip()
                         if chart_key and chart_key not in chart_status_by_key:
@@ -2750,9 +2758,9 @@ class WorkerThread(QThread):
                         if not bracket_project_path.is_file():
                             detail = f"normal _bracket PTGui project not found: {bracket_project_path}"
                             self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
-                            skipped_chart_dirs.append((chart_export_dir, detail))
+                            skipped_chart_dirs.append((chart_export_dir, detail, "FAILED"))
                             if chart_key:
-                                chart_status_by_key[chart_key] = {"status": "SKIPPED", "detail": detail}
+                                chart_status_by_key[chart_key] = {"status": "FAILED", "detail": detail}
                             continue
 
                         chart_mask_path = self._resolve_chart_mask_for_template(default_chart_mask_template)
@@ -4370,6 +4378,16 @@ class MainWindow(QMainWindow):
             exiftool_error = _tool_missing_message(self.config.exiftool, "exiftool")
             if exiftool_error:
                 missing_tools.append(exiftool_error)
+
+        if auto_step4_chj2:
+            try:
+                import cv2  # noqa: F401
+            except ImportError:
+                missing_tools.append(
+                    "cv2 (opencv-python) が見つかりません。\n"
+                    "CHJ2 chart stitch の角度検出に必要です。\n"
+                    "pip install opencv-python"
+                )
 
         if missing_tools:
             message = (

@@ -18,6 +18,7 @@ from pathlib import Path
 # --- Global Configuration ---
 SCRIPT_DIR = Path(__file__).absolute().parent
 LOG_DIR = SCRIPT_DIR / "_logs"
+_SUPPRESSED_REPEAT_LOG_KEYS = set()
 
 
 def _get_k_tools_root():
@@ -202,7 +203,66 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
         should_abort: Optional callback returning True when cancellation is requested
     """
     try:
-        logging.info(f"Running {purpose}: {' '.join(map(str, command_list))}")
+        log_command_text = " ".join(map(str, command_list))
+        suppress_repeat_log = False
+        repeat_log_key = None
+        if purpose.startswith("PTGui(") and "-createproject" in command_list:
+            try:
+                create_idx = command_list.index("-createproject")
+                output_idx = command_list.index("-output")
+            except ValueError:
+                create_idx = None
+                output_idx = None
+
+            if create_idx is not None and output_idx is not None and output_idx > create_idx:
+                input_count = max(0, output_idx - create_idx - 1)
+                summary_parts = [str(command_list[0]), "-createproject", f"[{input_count} inputs]"]
+                if "-template" in command_list:
+                    try:
+                        template_idx = command_list.index("-template")
+                        if template_idx + 1 < len(command_list):
+                            summary_parts.extend(["-template", str(command_list[template_idx + 1])])
+                    except ValueError:
+                        pass
+                if output_idx + 1 < len(command_list):
+                    summary_parts.extend(["-output", str(command_list[output_idx + 1])])
+                if "-stitchnogui" in command_list:
+                    summary_parts.append("-stitchnogui")
+                log_command_text = " ".join(summary_parts)
+        elif purpose.startswith("Nuke(IDT→"):
+            try:
+                fmt_idx = command_list.index("--format")
+                bit_idx = command_list.index("--bit-depth")
+                script_path = command_list[2] if len(command_list) > 2 else ""
+                fmt_value = command_list[fmt_idx + 1] if fmt_idx + 1 < len(command_list) else ""
+                bit_value = command_list[bit_idx + 1] if bit_idx + 1 < len(command_list) else ""
+                ocio_working = command_list[3] if len(command_list) > 3 else ""
+                ocio_output = command_list[4] if len(command_list) > 4 else ""
+                summary_parts = [
+                    str(command_list[0]),
+                    "-t",
+                    str(script_path),
+                    str(ocio_working),
+                    str(ocio_output),
+                    "--format",
+                    str(fmt_value),
+                    "--bit-depth",
+                    str(bit_value),
+                    "[input]",
+                    "[camera]",
+                    "[output]",
+                ]
+                log_command_text = " ".join(summary_parts)
+                repeat_log_key = ("nuke_idt", str(purpose))
+                if repeat_log_key in _SUPPRESSED_REPEAT_LOG_KEYS:
+                    suppress_repeat_log = True
+                else:
+                    _SUPPRESSED_REPEAT_LOG_KEYS.add(repeat_log_key)
+            except Exception:
+                pass
+
+        if not suppress_repeat_log:
+            logging.info(f"Running {purpose}: {log_command_text}")
 
         # Create isolated environment for Qt-based tools like Nuke
         if isolate_qt:
