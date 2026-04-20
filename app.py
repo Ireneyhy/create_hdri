@@ -235,6 +235,9 @@ class WorkerThread(QThread):
         self.ptgui_template_path = Path(ptgui_template_path) if ptgui_template_path else None
         self.ptgui_sun_template_path = Path(ptgui_sun_template_path) if ptgui_sun_template_path else None
         self.ptgui_theta_template_path = Path(ptgui_theta_template_path) if ptgui_theta_template_path else None
+        self.ptgui_theta_raw_template_path = (
+            Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_raw.pts"
+        )
         self.ptgui_template_override_path = (
             Path(ptgui_template_override_path) if ptgui_template_override_path else None
         )
@@ -2029,6 +2032,7 @@ class WorkerThread(QThread):
             direct_step2_tiffs = {}
             direct_step3_rec2020_tiffs = {}
             direct_step3_step1_inputs = {}
+            direct_step3_theta_dngs = {}
             if allow_direct_step3:
                 acescg_exrs = sorted(
                     [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
@@ -2060,6 +2064,12 @@ class WorkerThread(QThread):
                 )
                 for image_path in step1_inputs:
                     direct_step3_step1_inputs.setdefault(image_path.parent, []).append(image_path)
+                theta_raw_dngs = sorted(
+                    [f for f in raw_files if f.suffix.lower() == ".dng"],
+                    key=lambda p: str(p),
+                )
+                for dng_path in theta_raw_dngs:
+                    direct_step3_theta_dngs.setdefault(dng_path.parent, []).append(dng_path)
             if allow_direct_step2_idt:
                 direct_tiffs = sorted(tiff_files, key=lambda p: str(p))
                 for tiff_path in direct_tiffs:
@@ -2179,10 +2189,11 @@ class WorkerThread(QThread):
                             and not direct_step3_acescg_tiffs
                             and not direct_step3_rec2020_tiffs
                             and not direct_step3_step1_inputs
+                            and not direct_step3_theta_dngs
                         ):
                             self.finished.emit(
                                 False,
-                                "Step 3 用の入力(ACEScg EXR/TIFF、THETA *_rec2020 TIFF、または step1_tiff* の画像)が見つかりません。"
+                                "Step 3 用の入力(ACEScg EXR/TIFF、THETA *_rec2020 TIFF、step1_tiff* の画像、または THETA Z1 DNG)が見つかりません。"
                             )
                             return
                         for export_dir, files in sorted(direct_step3_exrs.items(), key=lambda kv: str(kv[0])):
@@ -2193,6 +2204,8 @@ class WorkerThread(QThread):
                             self.progress_update.emit(f"Step3 直接入力(Rec2020 TIFF): {export_dir} ({len(files)} files)")
                         for export_dir, files in sorted(direct_step3_step1_inputs.items(), key=lambda kv: str(kv[0])):
                             self.progress_update.emit(f"Step3 直接入力(Step1 image): {export_dir} ({len(files)} files)")
+                        for export_dir, files in sorted(direct_step3_theta_dngs.items(), key=lambda kv: str(kv[0])):
+                            self.progress_update.emit(f"Step3 直接入力(THETA Z1 DNG): {export_dir} ({len(files)} files)")
                 else:
                     self.finished.emit(False, "処理対象TIFFが見つかりません。先に現像（Step 1）を実行してください。")
                     return
@@ -2545,6 +2558,29 @@ class WorkerThread(QThread):
                         if cam_model:
                             ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
 
+                for export_dir, files in direct_step3_theta_dngs.items():
+                    ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
+                    theta_dng_inputs = []
+                    for dng_path in files:
+                        cam_model = self._detect_camera_model(dng_path)
+                        if not self._is_theta_z1_camera_model(cam_model):
+                            continue
+                        theta_dng_inputs.append(dng_path)
+                        source_meta = self._get_source_exposure_metadata(dng_path)
+                        if source_meta:
+                            ptgui_image_metadata.setdefault(ptgui_export_dir, {})[dng_path.name] = source_meta
+                        if cam_model:
+                            ptgui_camera_models.setdefault(ptgui_export_dir, set()).add(cam_model)
+                    if theta_dng_inputs:
+                        ptgui_inputs.setdefault(ptgui_export_dir, []).extend(theta_dng_inputs)
+                        source_map = ptgui_input_sources.setdefault(ptgui_export_dir, {})
+                        for dng_input in theta_dng_inputs:
+                            source_map[dng_input.name] = dng_input
+                    if theta_dng_inputs:
+                        self.progress_update.emit(
+                            f"  THETA Z1 DNG を PTGui 直接入力に使用: {len(theta_dng_inputs)} files ({export_dir.name})"
+                        )
+
                 if not ptgui_inputs:
                     if self.chj2_mode and chj2_skipped_non_xe5 > 0:
                         self.progress_update.emit(
@@ -2555,7 +2591,8 @@ class WorkerThread(QThread):
                         self.finished.emit(
                             False,
                             "Step 3 failed: PTGui に渡す入力がありません。Step2(IDT) 実行済みの ACEScg 出力、"
-                            "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、または step1_tiff* の画像を用意してください。"
+                            "Step3直接入力の *_ACEScg.exr / *_ACEScg.tif/.tiff、*_rec2020.tiff、step1_tiff* の画像、"
+                            "または THETA Z1 の DNG ファイルを用意してください。"
                         )
                         return
 
@@ -2606,7 +2643,12 @@ class WorkerThread(QThread):
                             p.suffix.lower() in (".tif", ".tiff") and p.stem.lower().endswith("_rec2020")
                             for p in inputs_sorted
                         )
-                        inject_ptgui_metadata = not (all_theta_inputs and all_rec2020_tiffs)
+                        all_theta_dngs = bool(inputs_sorted) and all(
+                            p.suffix.lower() == ".dng" for p in inputs_sorted
+                        ) and all_theta_inputs
+                        inject_ptgui_metadata = not (
+                            all_theta_inputs and (all_rec2020_tiffs or all_theta_dngs)
+                        )
                         if inject_ptgui_metadata:
                             if not metadata_for_export:
                                 self.finished.emit(
@@ -2616,6 +2658,10 @@ class WorkerThread(QThread):
                                 return
                             self.progress_update.emit(
                                 f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                            )
+                        elif all_theta_dngs:
+                            self.progress_update.emit(
+                                "  PTGuiメタデータ注入: スキップ (THETA Z1 DNG は埋め込みメタデータを使用)"
                             )
                         else:
                             self.progress_update.emit(
@@ -2634,15 +2680,22 @@ class WorkerThread(QThread):
                             template_path = self.ptgui_template_override_path
                             self.progress_update.emit(f"  PTGuiテンプレート override 使用: {template_path}")
                         elif theta_detected:
-                            expected_template_obj = self.ptgui_theta_template_path
-                            expected_template = str(expected_template_obj) if expected_template_obj else "(not set)"
-                            template_path = self._resolve_ptgui_template_for_model(
-                                "RICOH THETA Z1",
-                                sun_merge_mode=False,
-                            )
-                            self.progress_update.emit(
-                                f"  PTGuiテンプレート候補(THETA): {expected_template}"
-                            )
+                            if all_theta_dngs:
+                                raw_tpl = self.ptgui_theta_raw_template_path
+                                template_path = raw_tpl if raw_tpl.is_file() else None
+                                self.progress_update.emit(
+                                    f"  PTGuiテンプレート候補(THETA raw DNG): {raw_tpl}"
+                                )
+                            else:
+                                expected_template_obj = self.ptgui_theta_template_path
+                                expected_template = str(expected_template_obj) if expected_template_obj else "(not set)"
+                                template_path = self._resolve_ptgui_template_for_model(
+                                    "RICOH THETA Z1",
+                                    sun_merge_mode=False,
+                                )
+                                self.progress_update.emit(
+                                    f"  PTGuiテンプレート候補(THETA): {expected_template}"
+                                )
                         elif export_is_sun or export_is_chart:
                             expected_template_obj = self.ptgui_sun_template_path
                             expected_template = str(expected_template_obj) if expected_template_obj else "(K_SHOW not set)"
@@ -3080,6 +3133,10 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _build_ptgui_theta_template_path():
         return str(Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template.pts")
+
+    @staticmethod
+    def _build_ptgui_theta_raw_template_path():
+        return str(Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_raw.pts")
 
     @staticmethod
     def _build_common_ocio_config_path():
