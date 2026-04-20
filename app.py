@@ -572,8 +572,8 @@ class WorkerThread(QThread):
             "- `SKIPPED`: 対象ショットは認識されたものの、normal/sun ペア不足などで final composite を実行していない状態です。",
             "- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。",
             "- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。",
-            "- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。",
-            "- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。",
+            "- `NO _chart`: 対象ショットに `_chart` 素材が無く、chart stitch 対象ではない状態です。",
+            "- `SKIPPED` (`Chart Stitch`): `_chart` 素材はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。",
             "- `FAILED` (`Chart Stitch`): `_bracket` 対応なし・フレーム数不足・PTGuiプロジェクト未生成など、chart stitch の準備段階で失敗した状態です。",
             "",
             "## Assets",
@@ -2596,18 +2596,31 @@ class WorkerThread(QThread):
                         self.progress_update.emit(f"PTGui: {export_dir}")
                         self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
                         metadata_for_export = ptgui_image_metadata.get(export_dir, {})
-                        if not metadata_for_export:
-                            self.finished.emit(
-                                False,
-                                f"Step 3 failed: PTGui 用メタデータを注入できないため中止しました ({export_dir})",
-                            )
-                            return
-                        self.progress_update.emit(
-                            f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
-                        )
                         camera_models = ptgui_camera_models.get(export_dir, set())
                         model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
                         theta_detected = any(self._is_theta_z1_camera_model(m) for m in model_norms)
+                        all_theta_inputs = bool(model_norms) and all(
+                            self._is_theta_z1_camera_model(m) for m in model_norms
+                        )
+                        all_rec2020_tiffs = bool(inputs_sorted) and all(
+                            p.suffix.lower() in (".tif", ".tiff") and p.stem.lower().endswith("_rec2020")
+                            for p in inputs_sorted
+                        )
+                        inject_ptgui_metadata = not (all_theta_inputs and all_rec2020_tiffs)
+                        if inject_ptgui_metadata:
+                            if not metadata_for_export:
+                                self.finished.emit(
+                                    False,
+                                    f"Step 3 failed: PTGui 用メタデータを注入できないため中止しました ({export_dir})",
+                                )
+                                return
+                            self.progress_update.emit(
+                                f"  PTGuiメタデータ注入: {len(metadata_for_export)}/{len(inputs_sorted)} ファイル"
+                            )
+                        else:
+                            self.progress_update.emit(
+                                "  PTGuiメタデータ注入: スキップ (THETA Z1 *_rec2020 TIFF は埋め込みメタデータを使用)"
+                            )
                         export_is_sun = step3_export_is_sun.get(export_dir, self.sun_merge_mode)
                         export_is_chart = self._is_chart_footage_path(export_dir)
                         template_path = None
@@ -2695,6 +2708,7 @@ class WorkerThread(QThread):
                             project_template=template_path,
                             should_abort=self.is_aborted,
                             image_metadata_by_filename=metadata_for_export,
+                            inject_image_metadata=inject_ptgui_metadata,
                             mask_bitmap_path=chart_mask_path,
                             mask_target_filenames=chart_input_names,
                             prevent_overwrite=allow_direct_step3,

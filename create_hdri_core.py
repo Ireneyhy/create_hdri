@@ -718,6 +718,7 @@ def run_ptgui_stitch(
     project_template=None,
     should_abort=None,
     image_metadata_by_filename=None,
+    inject_image_metadata=True,
     mask_bitmap_path=None,
     mask_target_filenames=None,
     prevent_overwrite=False,
@@ -810,14 +811,17 @@ def run_ptgui_stitch(
             should_abort=should_abort,
         )
 
-    if image_metadata_by_filename:
-        injected = inject_ptgui_image_metadata(project_path, image_metadata_by_filename)
-        if not injected:
-            logging.warning("PTGui stitch aborted: no metadata was injected into the project.")
+    if inject_image_metadata:
+        if image_metadata_by_filename:
+            injected = inject_ptgui_image_metadata(project_path, image_metadata_by_filename)
+            if not injected:
+                logging.warning("PTGui stitch aborted: no metadata was injected into the project.")
+                return False
+        else:
+            logging.warning("PTGui stitch aborted: no source metadata map was provided.")
             return False
     else:
-        logging.warning("PTGui stitch aborted: no source metadata map was provided.")
-        return False
+        logging.info("PTGui image metadata injection skipped; using source file metadata as-is.")
 
     if mask_bitmap_path and mask_target_filenames:
         inject_ptgui_group_mask(project_path, mask_bitmap_path, mask_target_filenames)
