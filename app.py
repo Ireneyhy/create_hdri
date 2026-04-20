@@ -2765,6 +2765,8 @@ class WorkerThread(QThread):
                             mask_bitmap_path=chart_mask_path,
                             mask_target_filenames=chart_input_names,
                             prevent_overwrite=allow_direct_step3,
+                            inject_project_settings=True,
+                            tonemappanorama=all_theta_dngs,
                         ):
                             if self.is_aborted():
                                 raise InterruptedError("Cancelled by user")

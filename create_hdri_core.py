@@ -722,6 +722,8 @@ def run_ptgui_stitch(
     mask_bitmap_path=None,
     mask_target_filenames=None,
     prevent_overwrite=False,
+    inject_project_settings=True,
+    tonemappanorama=False,
 ):
     """Run PTGui stitch for a list of input images.
 
@@ -826,16 +828,17 @@ def run_ptgui_stitch(
     if mask_bitmap_path and mask_target_filenames:
         inject_ptgui_group_mask(project_path, mask_bitmap_path, mask_target_filenames)
 
-    if set_ptgui_tonemappanorama(project_path, False):
-        logging.info("PTGui project updated: hdrsettings.tonemappanorama=False")
-    else:
-        logging.warning("PTGui stitch aborted: failed to set hdrsettings.tonemappanorama=False")
-        return False
+    if inject_project_settings:
+        if set_ptgui_tonemappanorama(project_path, tonemappanorama):
+            logging.info(f"PTGui project updated: hdrsettings.tonemappanorama={tonemappanorama}")
+        else:
+            logging.warning(f"PTGui stitch aborted: failed to set hdrsettings.tonemappanorama={tonemappanorama}")
+            return False
 
-    # In template-driven fixed-rig flows, allow stitching even if some CPs are missing.
-    if project_template:
-        if set_ptgui_stitchonlyifcontrolpoints(project_path, False):
-            logging.info("PTGui project updated: stitchonlyifcontrolpoints=False")
+        # In template-driven fixed-rig flows, allow stitching even if some CPs are missing.
+        if project_template:
+            if set_ptgui_stitchonlyifcontrolpoints(project_path, False):
+                logging.info("PTGui project updated: stitchonlyifcontrolpoints=False")
 
     cmd_stitch = [
         ptgui_exe,
