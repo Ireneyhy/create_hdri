@@ -32,7 +32,7 @@ def _get_k_tools_root():
 def setup_logging():
     """Configures logging to file and console."""
     LOG_DIR.mkdir(exist_ok=True)
-    log_file = LOG_DIR / "createHDRI_py.log"
+    log_file = LOG_DIR / "create_hdri.log"
 
     logging.basicConfig(
         level=logging.INFO,
@@ -43,6 +43,14 @@ def setup_logging():
         ],
         force=True,
     )
+
+
+def _log_once(key, level, message):
+    """Log a message once for the current process."""
+    if key in _SUPPRESSED_REPEAT_LOG_KEYS:
+        return
+    _SUPPRESSED_REPEAT_LOG_KEYS.add(key)
+    logging.log(level, message)
 
 
 def _sanitize_suffix(label):
@@ -73,7 +81,7 @@ class Config:
 
         # Define tool paths
         self.nuke_script = SCRIPT_DIR / "nuke_merge.py"
-        self.nuke_file = k_tools_root / "pipeline/K_CreateHDRI/nuke_merge/Nuke_HDRI_Merge_v2.nk"
+        self.nuke_file = k_tools_root / "pipeline/create_hdri/nuke_merge/Nuke_HDRI_Merge_v2.nk"
         self.final_hdri_nuke_script = SCRIPT_DIR / "nuke_hdri_finalize.py"
         self.ptgui_exe = None
         self.darktable_style = None
@@ -260,6 +268,17 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
                     _SUPPRESSED_REPEAT_LOG_KEYS.add(repeat_log_key)
             except Exception:
                 pass
+        elif purpose in ("LibRaw(IDT)", "LibRaw", "LibRaw(THETA_Z1_REC2020_709)"):
+            try:
+                flags = command_list[1:-2]
+                log_command_text = " ".join([str(command_list[0])] + [str(f) for f in flags] + ["[output]", "[input]"])
+            except Exception:
+                pass
+            repeat_log_key = ("libraw_cmd", purpose)
+            if repeat_log_key in _SUPPRESSED_REPEAT_LOG_KEYS:
+                suppress_repeat_log = True
+            else:
+                _SUPPRESSED_REPEAT_LOG_KEYS.add(repeat_log_key)
 
         if not suppress_repeat_log:
             logging.info(f"Running {purpose}: {log_command_text}")
@@ -280,14 +299,15 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
         stderr = ""
         if capture_output:
             # Use temp files to avoid PIPE buffer deadlocks on verbose commands.
-            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout_fp, \
-                    tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_fp:
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stdout_fp, \
+                    tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_fp:
                 process = subprocess.Popen(
                     command_list,
                     stdout=stdout_fp,
                     stderr=stderr_fp,
                     text=True,
                     encoding="utf-8",
+                    errors="replace",
                     env=env,
                 )
 
@@ -314,6 +334,7 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
                 stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 env=env,
             )
             while process.poll() is None:
@@ -351,6 +372,9 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
         if e.stderr:
             logging.error(f"{purpose} stderr:\n{e.stderr}")
         return False
+    except Exception:
+        logging.exception(f"Unexpected error executing {purpose}.")
+        return False
 
 
 def _coerce_float(value):
@@ -365,6 +389,16 @@ def _coerce_float(value):
         num, den = text.split("/", 1)
         return float(num) / float(den)
     return float(text)
+
+
+def _coerce_ptgui_number(value):
+    """Normalize PTGui numeric metadata, preserving integers when exact."""
+    numeric = _coerce_float(value)
+    if numeric is None:
+        return None
+    if float(numeric).is_integer():
+        return int(numeric)
+    return float(numeric)
 
 
 def _normalize_meta_key(key):
@@ -432,14 +466,18 @@ def read_source_exposure_metadata(exiftool_path, source_file):
         )
         tint_value, _tint_key = _pick_metadata_value(row, ("Tint",))
 
+        wbmode = row.get("WhiteBalance")
+        if wbmode is not None and not isinstance(wbmode, str):
+            wbmode = None
+
         values = {
-            "aperture": _coerce_float(row.get("FNumber")),
-            "exposuretime": _coerce_float(row.get("ExposureTime")),
-            "iso": _coerce_float(row.get("ISO")),
-            "exposurebias": _coerce_float(exposure_bias),
-            "wbmode": row.get("WhiteBalance"),
-            "whitepoint_temperature": _coerce_float(temp_value),
-            "whitepoint_tint": _coerce_float(tint_value),
+            "aperture": _coerce_ptgui_number(row.get("FNumber")),
+            "exposuretime": _coerce_ptgui_number(row.get("ExposureTime")),
+            "iso": _coerce_ptgui_number(row.get("ISO")),
+            "exposurebias": _coerce_ptgui_number(exposure_bias),
+            "wbmode": wbmode,
+            "whitepoint_temperature": _coerce_ptgui_number(temp_value),
+            "whitepoint_tint": _coerce_ptgui_number(tint_value),
         }
         if temp_key and temp_key != "ColorTemperature":
             logging.info(f"PTGui metadata: using '{temp_key}' as whitepoint_temperature for {source_file}")
@@ -955,7 +993,28 @@ def run_exiftool(config, source_file, target_file):
         target_file,
     ]
     try:
-        logging.info(f"Running exiftool: {' '.join(map(str, exiftool_cmd))}")
+        exiftool_summary = " ".join(
+            [
+                str(config.exiftool),
+                "-overwrite_original",
+                "-m",
+                "-TagsFromFile",
+                "[source]",
+                "-all:all",
+                "-Make",
+                "-Model",
+                "-LensModel",
+                "-FocalLength",
+                "-FocalLengthIn35mmFormat",
+                "-ExposureTime",
+                "-FNumber",
+                "-ISO",
+                "-DateTimeOriginal",
+                "-Orientation#=1",
+                "[target]",
+            ]
+        )
+        _log_once(("exiftool_cmd", "copy_metadata"), logging.INFO, f"Running exiftool: {exiftool_summary}")
         process = subprocess.run(
             exiftool_cmd,
             check=True,
@@ -964,9 +1023,9 @@ def run_exiftool(config, source_file, target_file):
             encoding="utf-8",
         )
         if process.stdout:
-            logging.info(process.stdout)
+            logging.debug(process.stdout.strip())
         if process.stderr:
-            logging.warning(process.stderr)
+            logging.warning(process.stderr.strip())
         return True
     except FileNotFoundError:
         logging.warning(f"exiftool not found: {exiftool_cmd[0]}. Skipping EXIF copy.")
@@ -974,9 +1033,9 @@ def run_exiftool(config, source_file, target_file):
     except subprocess.CalledProcessError as e:
         logging.warning("exiftool failed (skipping EXIF copy for this file).")
         if e.stdout:
-            logging.warning(e.stdout)
+            logging.warning(e.stdout.strip())
         if e.stderr:
-            logging.warning(e.stderr)
+            logging.warning(e.stderr.strip())
         return False
 
 

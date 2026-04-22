@@ -367,6 +367,12 @@ class WorkerThread(QThread):
         self.safe_emit(self.progress_update, message)
         logging.info(str(message).rstrip())
 
+    def _emit_log_divider(self, title, char="="):
+        line = char * 72
+        self._emit_progress_log(line)
+        self._emit_progress_log(str(title).strip())
+        self._emit_progress_log(line)
+
     def _emit_darktable_unc_warning_once(self, message):
         if self._darktable_unc_warning_shown:
             return
@@ -416,7 +422,7 @@ class WorkerThread(QThread):
     @staticmethod
     def _is_generated_export_dir_name(name):
         text = str(name or "").strip().lower()
-        return text.startswith("k_createhdri_exported")
+        return text.startswith("create_hdri_exported")
 
     def _build_chart_pair_key(self, path_value, *, chart_as_bracket=False):
         try:
@@ -1109,7 +1115,7 @@ class WorkerThread(QThread):
             or source_parent.name.startswith("step3_")
         ):
             source_parent = source_parent.parent
-        if source_parent.name.lower().startswith("k_createhdri_exported"):
+        if source_parent.name.lower().startswith("create_hdri_exported"):
             source_parent = source_parent.parent
 
         raw_exts = (".raf", ".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2")
@@ -1412,7 +1418,7 @@ class WorkerThread(QThread):
 
     def _find_existing_tiff(self, raw_path):
         parent_dir = raw_path.parent
-        base_name = "K_CreateHDRI_exported"
+        base_name = "create_hdri_exported"
         export_dirs = [
             p for p in parent_dir.iterdir()
             if p.is_dir() and (p.name == base_name or p.name.startswith(f"{base_name}_"))
@@ -1439,14 +1445,14 @@ class WorkerThread(QThread):
         return None, export_dirs[0]
 
     def _prepare_export_dir(self, directory):
-        base_dir = directory / "K_CreateHDRI_exported"
+        base_dir = directory / "create_hdri_exported"
         if not base_dir.exists():
             base_dir.mkdir(exist_ok=False)
             return base_dir
 
         idx = 1
         while True:
-            candidate = directory / f"K_CreateHDRI_exported_{idx:03d}"
+            candidate = directory / f"create_hdri_exported_{idx:03d}"
             if not candidate.exists():
                 candidate.mkdir(exist_ok=False)
                 return candidate
@@ -1555,7 +1561,7 @@ class WorkerThread(QThread):
             or path.name.startswith("step3_")
         ):
             parent = path.parent
-            if parent.name == "K_CreateHDRI_exported" or parent.name.startswith("K_CreateHDRI_exported_"):
+            if parent.name == "create_hdri_exported" or parent.name.startswith("create_hdri_exported_"):
                 return parent
         return path
 
@@ -1704,7 +1710,7 @@ class WorkerThread(QThread):
         current = path.parent
         while True:
             name = current.name.lower()
-            if name.startswith("k_createhdri_exported"):
+            if name.startswith("create_hdri_exported"):
                 return current.parent
             if current.parent == current:
                 return path.parent
@@ -1783,7 +1789,7 @@ class WorkerThread(QThread):
         if not self.final_template_path or not self.final_template_path.is_file():
             return False, f"Step 4(auto) failed: template not found: {self.final_template_path}", None
 
-        self.progress_update.emit("\nStep 4/4: CHJ2 auto final composite 開始")
+        self._emit_log_divider("Step 4/4: CHJ2 auto final composite 開始")
         self.progress_update.emit(f"  Step4 Nuke executable: {nuke_exe}")
         self.progress_update.emit(f"  Step4 template: {self.final_template_path}")
         if step3_dirs is not None:
@@ -2080,7 +2086,7 @@ class WorkerThread(QThread):
 
             if self.run_step1:
                 # Stage 1: RAW -> TIFF
-                self.progress_update.emit("\nStep 1/3: 現像（RAW→TIFF）開始")
+                self._emit_log_divider("Step 1/3: 現像（RAW→TIFF）開始")
                 step1_nuke_exe = None
                 if self.step1_nuke_render_enabled:
                     step1_nuke_exe = self._resolve_step1_nuke_exe()
@@ -2227,7 +2233,7 @@ class WorkerThread(QThread):
                     "nuke": "Nuke",
                 }
                 tool_label = tool_label_map.get(idt_tool, idt_tool)
-                self.progress_update.emit(f"\nStep 2/3: IDT 適用 ({tool_label})")
+                self._emit_log_divider(f"Step 2/3: IDT 適用 ({tool_label})")
                 self.progress_update.emit(f"  出力設定: {self._idt_output_label()}")
                 if self.auto_step4_chj2:
                     self.progress_update.emit(
@@ -2325,7 +2331,7 @@ class WorkerThread(QThread):
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
             elif self.run_step2:
-                self.progress_update.emit("\nStep 2/3: メタデータ反映")
+                self._emit_log_divider("Step 2/3: メタデータ反映")
                 for i, (raw_path, tiff_path, _export_dir) in enumerate(raw_items, 1):
                     self._check_abort()
                     self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {tiff_path.name}")
@@ -2339,7 +2345,7 @@ class WorkerThread(QThread):
                         "Step1削除はスキップ: Nuke Merge は Step1 の *_rec2020 TIFF を使用します。"
                     )
                 else:
-                    self.progress_update.emit("\nStep 2後処理: Step1 TIFF を削除")
+                    self._emit_log_divider("Step 2後処理: Step1 TIFF を削除", "-")
                     deleted_files = self._delete_step1_outputs(raw_items)
                     step1_cleanup_count = len(deleted_files)
                     self.progress_update.emit(f"  削除件数: {step1_cleanup_count}")
@@ -2349,7 +2355,7 @@ class WorkerThread(QThread):
             chart_status_by_key = {}
             if self.run_step3 and self.stitch_engine == "ptgui":
                 self._check_abort()
-                self.progress_update.emit("\nStep 3/3: PTGui スティッチ開始")
+                self._emit_log_divider("Step 3/3: PTGui スティッチ開始")
                 ptgui_inputs = {}
                 ptgui_camera_models = {}
                 ptgui_image_metadata = {}
@@ -2630,7 +2636,7 @@ class WorkerThread(QThread):
                         self._check_abort()
                         current_step3_export_dirs.add(Path(export_dir))
                         inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
-                        self.progress_update.emit(f"PTGui: {export_dir}")
+                        self._emit_log_divider(f"PTGui: {export_dir}", "-")
                         self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
                         metadata_for_export = ptgui_image_metadata.get(export_dir, {})
                         camera_models = ptgui_camera_models.get(export_dir, set())
@@ -2805,7 +2811,7 @@ class WorkerThread(QThread):
                         bracket_export_dir = Path(chart_job["bracket_export_dir"])
                         current_step3_export_dirs.add(chart_export_dir)
                         inputs_sorted = sorted({Path(p) for p in chart_job["inputs"]}, key=lambda p: p.name)
-                        self.progress_update.emit(f"PTGui(chart): {chart_export_dir}")
+                        self._emit_log_divider(f"PTGui(chart): {chart_export_dir}", "-")
                         self.progress_update.emit(
                             "  CHJ2 chart source project: "
                             f"{self._ptgui_project_path_for_export_dir(bracket_export_dir)}"
@@ -2907,7 +2913,7 @@ class WorkerThread(QThread):
                         stitch_output_label = "PTGui スティッチ"
             elif self.run_step3 and self.stitch_engine == "nuke_merge":
                 self._check_abort()
-                self.progress_update.emit("\nStep 3/3: Nuke Merge 開始（THETA Z1 only）")
+                self._emit_log_divider("Step 3/3: Nuke Merge 開始（THETA Z1 only）")
                 nuke_exe = self._resolve_stitch_nuke_exe()
                 if not nuke_exe:
                     self.finished.emit(False, "Step 3 failed: Nuke Merge 用の Nuke 実行ファイルが見つかりません。")
@@ -2980,13 +2986,13 @@ class WorkerThread(QThread):
             _raw_export_paths = set()
             for p in processed_dirs.values():
                 out_path = Path(p)
-                if self.run_step1 and out_path.name.startswith("K_CreateHDRI_exported"):
+                if self.run_step1 and out_path.name.startswith("create_hdri_exported"):
                     step1_dir = out_path / "step1_tiff"
                     if step1_dir.is_dir():
                         out_path = step1_dir
                 _raw_export_paths.add(out_path)
             # Drop any path that is a strict parent of another path in the set
-            # (e.g. K_CreateHDRI_exported_003 when step3_ptgui also appears)
+            # (e.g. create_hdri_exported_003 when step3_ptgui also appears)
             export_folders_str = sorted(
                 str(p) for p in _raw_export_paths
                 if not any(p != q and str(q).startswith(str(p) + "/") for q in _raw_export_paths)
@@ -3083,6 +3089,10 @@ class MainWindow(QMainWindow):
         self._auto_set_path_steps = False
         self._cached_merge_input_mode = None
         self.worker = None
+        self._dir_queue = []
+        self._queued_input_dirs = None
+        self._worker_base_args = None
+        self._worker_kwargs = None
         self.log_handler = None
         self.init_ui()
         setup_logging()
@@ -3175,7 +3185,7 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         """Initialize the user interface."""
-        window_title = "K_CreateHDRI"
+        window_title = "Create HDRI"
         if os.environ.get("K_DEV_ROOT"):
             window_title += " (DEV)"
         self.setWindowTitle(f"{window_title}")
@@ -3199,16 +3209,20 @@ class MainWindow(QMainWindow):
 
         # Input Directory Selection
         dir_group = QGroupBox("入力フォルダ")
-        dir_layout = QHBoxLayout()
-        self.dir_input = QLineEdit()
-        self.dir_input.setPlaceholderText("処理対象フォルダを選択（Step1: RAW / Step2-3: EXR、TIFFも可）…")
-        self.dir_input.textChanged.connect(self.on_input_path_changed)
-        dir_browse_btn = QPushButton("参照…")
-        dir_browse_btn.clicked.connect(self.browse_directory)
-        dir_layout.addWidget(self.dir_input)
-        dir_layout.addWidget(dir_browse_btn)
-        dir_group.setLayout(dir_layout)
+        dir_group_layout = QVBoxLayout()
+        self._dir_rows = []  # list of (QLineEdit, browse_btn, remove_btn, row_widget)
+        self._dir_rows_widget = QWidget()
+        self._dir_rows_layout = QVBoxLayout(self._dir_rows_widget)
+        self._dir_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._dir_rows_layout.setSpacing(4)
+        dir_group_layout.addWidget(self._dir_rows_widget)
+        add_dir_btn = QPushButton("＋ フォルダを追加")
+        add_dir_btn.clicked.connect(lambda: self._add_dir_input_row())
+        dir_group_layout.addWidget(add_dir_btn)
+        dir_group.setLayout(dir_group_layout)
         layout.addWidget(dir_group)
+        self._add_dir_input_row()
+        self.dir_input = self._dir_rows[0][0]
 
         # Show Preset
         preset_group = QGroupBox("Show プリセット")
@@ -3300,7 +3314,7 @@ class MainWindow(QMainWindow):
         ocio_layout_v = QVBoxLayout()
         self.step2_only_checkbox = self._create_step_toggle("idt")
         ocio_layout_v.addWidget(self.step2_only_checkbox)
-        self.delete_step1_after_step2_checkbox = QCheckBox("完了後にStep1のデータを削除")
+        self.delete_step1_after_step2_checkbox = QCheckBox("IDT適用前のデータを削除")
         self.delete_step1_after_step2_checkbox.setChecked(False)
         self.delete_step1_after_step2_checkbox.toggled.connect(self.refresh_output_preview_labels)
         ocio_layout_v.addWidget(self.delete_step1_after_step2_checkbox)
@@ -3476,13 +3490,58 @@ class MainWindow(QMainWindow):
         y = available.y() + (available.height() - height) // 2
         self.move(max(available.x(), x), max(available.y(), y))
 
-    def browse_directory(self):
-        """Open directory browser dialog."""
-        directory = QFileDialog.getExistingDirectory(
-            self, "Select Input Folder", str(Path.home())
-        )
+    def _add_dir_input_row(self, path=""):
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(4)
+
+        line_edit = QLineEdit()
+        line_edit.setText(path)
+        if not self._dir_rows:
+            line_edit.setPlaceholderText("処理対象フォルダを選択（Step1: RAW / Step2-3: EXR、TIFFも可）…")
+            line_edit.textChanged.connect(self.on_input_path_changed)
+
+        browse_btn = QPushButton("参照…")
+        remove_btn = QPushButton("×")
+        remove_btn.setFixedWidth(28)
+        remove_btn.setVisible(False)
+
+        row_layout.addWidget(line_edit)
+        row_layout.addWidget(browse_btn)
+        row_layout.addWidget(remove_btn)
+        self._dir_rows.append((line_edit, browse_btn, remove_btn, row_widget))
+        self._dir_rows_layout.addWidget(row_widget)
+
+        browse_btn.clicked.connect(lambda: self._browse_for_row(line_edit))
+        remove_btn.clicked.connect(lambda: self._remove_dir_input_row(row_widget))
+
+        if len(self._dir_rows) > 1:
+            remove_btn.setVisible(True)
+            self._dir_rows[0][2].setVisible(True)
+
+    def _remove_dir_input_row(self, row_widget):
+        for i, (le, bb, rb, rw) in enumerate(self._dir_rows):
+            if rw is row_widget:
+                self._dir_rows.pop(i)
+                self._dir_rows_layout.removeWidget(rw)
+                rw.deleteLater()
+                break
+        if len(self._dir_rows) == 1:
+            self._dir_rows[0][2].setVisible(False)
+
+    def _browse_for_row(self, line_edit):
+        current = line_edit.text().strip()
+        start = current if current and Path(current).exists() else str(Path.home())
+        directory = QFileDialog.getExistingDirectory(self, "フォルダを選択", start)
         if directory:
-            self.dir_input.setText(directory)
+            line_edit.setText(directory)
+
+    def get_input_dirs(self):
+        return [le.text().strip() for le, _, _, _ in self._dir_rows if le.text().strip()]
+
+    def browse_directory(self):
+        self._browse_for_row(self.dir_input)
 
     def browse_ptgui_template(self):
         """Open file browser dialog for optional PTGui template override."""
@@ -3847,13 +3906,13 @@ class MainWindow(QMainWindow):
         if run_step1:
             if darktable_selected:
                 step1_text = (
-                    f"Step 1 [{self._display_step_state(run_step1)}]: TIFF 16-bit, "
-                    f"カラースペース: Darktable ICC 出力（{self.config.darktable_icc.name if self.config.darktable_icc else 'ICCプロファイル'}）"
+                    f"Step 1 [{self._display_step_state(run_step1)}]: TIFF 16-bit "
+                    f"| Darktable ICC 出力（{self.config.darktable_icc.name if self.config.darktable_icc else 'ICCプロファイル'}）"
                 )
             else:
                 step1_text = (
-                    f"Step 1 [{self._display_step_state(run_step1)}]: ベース TIFF 16-bit, "
-                    "カラースペース: カメラ/RAW（THETA Z1 は Rec.2020 Transfer）"
+                    f"Step 1 [{self._display_step_state(run_step1)}]: ベース TIFF 16-bit "
+                    "| カメラ/RAW（THETA Z1 は Rec.2020 Transfer）"
                 )
                 if self.step1_nuke_render_checkbox.isChecked():
                     nuke_fmt = str(self.step1_nuke_format_combo.currentData() or "tiff").strip().lower()
@@ -3877,7 +3936,7 @@ class MainWindow(QMainWindow):
             idt_label = self._format_depth_label(idt_format, idt_depth)
             step2_text = (
                 f"Step 2 [{self._display_step_state(run_step2)}]: {idt_label}, "
-                f"カラースペース: {ocio_out_space}"
+                f"| {ocio_out_space}"
             )
             if step4_auto_mode:
                 step2_text += " [CHJ2 full auto: *_sun は TIFF 32-bit float に自動上書き]"
@@ -3896,7 +3955,7 @@ class MainWindow(QMainWindow):
             if stitch_engine == "nuke_merge":
                 step3_text = (
                     f"Step 3 [{self._display_step_state(run_step3)}]: EXR 32-bit float（+ PNGプレビュー）, "
-                    "カラースペース: ACEScg EXR / sRGB PNG, 入力: THETA Z1 *_rec2020 TIFF"
+                    "| ACEScg EXR / sRGB PNG, インプット: THETA Z1 *_rec2020 TIFF"
                 )
             else:
                 output_label = "TIFF" if (idt_enabled and idt_format == "tiff") else "EXR"
@@ -3907,8 +3966,7 @@ class MainWindow(QMainWindow):
                 else:
                     step3_space = "カメラ/RAW入力空間（THETA Z1 は Rec.2020）"
                 step3_text = (
-                    f"Step 3 [{self._display_step_state(run_step3)}]: PTGui スティッチ -> {output_label}, "
-                    f"カラースペース: {step3_space}"
+                    f"Step 3 [{self._display_step_state(run_step3)}]: PTGui スティッチ -> {step3_space} {output_label}, "
                 )
         else:
             step3_text = f"Step 3 [{self._display_step_state(run_step3)}]: 実行しません"
@@ -3919,7 +3977,7 @@ class MainWindow(QMainWindow):
                 step4_text = (
                     f"Step 4 [{self._display_step_state(run_step4)}]: CHJ2 自動最終合成 "
                     "(Step3 の *_bracket / *_bracket_sun を自動ペア化), "
-                    "出力: EXR 32-bit float (master + 4k + 2k + 1k) + Excel report"
+                    "出力: EXR 32-bit float (master + 4k + 2k + 1k) + markdown report"
                 )
             else:
                 step4_text = (
@@ -4183,7 +4241,7 @@ class MainWindow(QMainWindow):
                     if lowered.endswith("_bracket"):
                         saw_bracket_descendant = True
                     # Skip generated output trees and hidden dirs while scanning.
-                    if lowered.startswith("k_createhdri_exported") or lowered.startswith("."):
+                    if lowered.startswith("create_hdri_exported") or lowered.startswith("."):
                         continue
                     pruned.append(dirname)
                 dirnames[:] = pruned
@@ -4232,17 +4290,24 @@ class MainWindow(QMainWindow):
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
         ocioz_path = self.ocioz_path if apply_ocio else None
-        dng_dir = self.dir_input.text().strip()
-        process_input_dir = dng_dir
-        if (run_step1 or run_step2 or run_step3) and (not process_input_dir or not Path(process_input_dir).is_dir()):
-            # Re-enable log handler before returning
-            if self.log_handler:
-                logging.getLogger().addHandler(self.log_handler)
-            QMessageBox.warning(
-                self, "入力エラー",
-                "有効な入力フォルダを選択してください。"
-            )
-            return
+        queued_input_dirs = getattr(self, "_queued_input_dirs", None)
+        if queued_input_dirs:
+            all_input_dirs = [str(d).strip() for d in queued_input_dirs if str(d).strip()]
+            self._queued_input_dirs = None
+        else:
+            all_input_dirs = self.get_input_dirs()
+        if run_step1 or run_step2 or run_step3:
+            invalid = [d for d in all_input_dirs if not Path(d).is_dir()] if all_input_dirs else []
+            if not all_input_dirs or invalid:
+                if self.log_handler:
+                    logging.getLogger().addHandler(self.log_handler)
+                msg = "有効な入力フォルダを選択してください。"
+                if invalid:
+                    msg += "\n無効なフォルダ:\n" + "\n".join(invalid)
+                QMessageBox.warning(self, "入力エラー", msg)
+                return
+        process_input_dir = all_input_dirs[0] if all_input_dirs else ""
+        self._dir_queue = list(all_input_dirs[1:])
         merge_input_mode = self._detect_merge_input_mode(process_input_dir)
         sun_merge_mode = merge_input_mode in ("sun", "chart")
 
@@ -4499,7 +4564,13 @@ class MainWindow(QMainWindow):
             else:
                 step_labels.append("Step4 Final Sun Composite")
         self.log_text.append("処理を開始します")
-        self.log_text.append(f"入力フォルダ: {process_input_dir}")
+        all_dirs_for_log = [process_input_dir] + list(self._dir_queue)
+        if len(all_dirs_for_log) == 1:
+            self.log_text.append(f"入力フォルダ: {process_input_dir}")
+        else:
+            self.log_text.append(f"入力フォルダ ({len(all_dirs_for_log)} 件):")
+            for i, d in enumerate(all_dirs_for_log, 1):
+                self.log_text.append(f"  {i}. {d}")
         self.log_text.append(f"Sun merge mode: {'ON' if sun_merge_mode else 'OFF'}")
         self.log_text.append(f"実行ステップ: {', '.join(step_labels)}\n")
         if run_step2 and apply_ocio:
@@ -4546,11 +4617,7 @@ class MainWindow(QMainWindow):
                 return
 
         # Start worker thread
-        self.worker = WorkerThread(
-            self.config,
-            process_input_dir,
-            workflow,
-            color_suffix,
+        worker_kwargs = dict(
             stitch_engine=stitch_engine,
             ptgui_template_path=self.ptgui_xe5_template_path,
             ptgui_sun_template_path=self.ptgui_xe5_sun_template_path,
@@ -4583,6 +4650,9 @@ class MainWindow(QMainWindow):
             sun_merge_mode=sun_merge_mode,
             nuke_merge_ocio_path=nuke_merge_ocio_path,
         )
+        self._worker_base_args = (self.config, workflow, color_suffix)
+        self._worker_kwargs = worker_kwargs
+        self.worker = WorkerThread(self.config, process_input_dir, workflow, color_suffix, **worker_kwargs)
         self.worker.progress_update.connect(self.update_progress)
         self.worker.warning_popup.connect(self.on_worker_warning_popup)
         self.worker.finished.connect(self.processing_finished)
@@ -4617,24 +4687,40 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"... {self._suppressed_progress_lines} 件の詳細ログを省略")
             self._suppressed_progress_lines = 0
 
-        self.progress_bar.setVisible(False)
-        self.start_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-
-        # Log completion instead of showing modal dialog
         if success:
             self.log_text.append(f"\n✓ 完了: HDRI作成が完了しました。\n{message}")
         else:
             self.log_text.append(f"\n✗ エラー: HDRI作成に失敗しました。\n{message}")
 
         # Clean up worker thread AFTER UI updates to avoid Qt conflicts
-        if self.worker:
-            # Use QTimer to defer cleanup, avoiding immediate deletion during signal handling
-            if PYSIDE_VERSION == 6:
-                from PySide6.QtCore import QTimer
-            else:
-                from PySide2.QtCore import QTimer
+        if PYSIDE_VERSION == 6:
+            from PySide6.QtCore import QTimer
+        else:
+            from PySide2.QtCore import QTimer
 
+        pending = list(getattr(self, "_dir_queue", []))
+        if success and pending:
+            next_dir = pending.pop(0)
+
+            def start_next():
+                if self.worker:
+                    self.worker.deleteLater()
+                    self.worker = None
+                
+                self._dir_queue = pending
+                self._queued_input_dirs = [next_dir] + list(pending)
+                self.dir_input.setText(next_dir)
+                self.log_text.append(f"\n--- 次のフォルダを処理します: {next_dir} ---\n")
+                self.start_processing()
+
+            QTimer.singleShot(100, start_next)
+            return
+
+        self.progress_bar.setVisible(False)
+        self.start_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+
+        if self.worker:
             def cleanup():
                 if self.worker:
                     if self.worker.isRunning():
