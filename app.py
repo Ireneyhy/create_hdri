@@ -3087,6 +3087,7 @@ class MainWindow(QMainWindow):
         self.compact_ui_log = (not self.is_dev_session) and (not force_ui_verbose)
         self._suppressed_progress_lines = 0
         self._auto_set_path_steps = False
+        self._nuke_combo_preset_locked = False
         self._cached_merge_input_mode = None
         self.worker = None
         self._dir_queue = []
@@ -3654,6 +3655,7 @@ class MainWindow(QMainWindow):
 
     def on_show_preset_changed(self, _index=None):
         preset = self.show_preset_combo.currentData()
+        self._nuke_combo_preset_locked = False
         if preset == "none":
             # Reset form controls to default state.
             self.step1_only_checkbox.setChecked(True)
@@ -3707,6 +3709,15 @@ class MainWindow(QMainWindow):
                 os.environ.pop("OCIO", None)
             else:
                 os.environ["OCIO"] = self.original_ocio_env
+            nuke16_found = False
+            for i in range(self.nuke_combo.count()):
+                major, _ = _parse_nuke_display_version(self.nuke_combo.itemText(i))
+                if major == 16:
+                    self.nuke_combo.setCurrentIndex(i)
+                    nuke16_found = True
+                    break
+            self._nuke_combo_preset_locked = nuke16_found
+            self.update_step_sections_enabled()
             self.refresh_output_preview_labels()
             return
 
@@ -4077,7 +4088,7 @@ class MainWindow(QMainWindow):
         if not step2_enabled and self.delete_step1_after_step2_checkbox.isChecked():
             self.delete_step1_after_step2_checkbox.setChecked(False)
         self.delete_step1_after_step2_checkbox.setEnabled(step2_enabled)
-        self.nuke_combo.setEnabled(step2_enabled)
+        self.nuke_combo.setEnabled(step2_enabled and not self._nuke_combo_preset_locked)
         self.idt_output_format_combo.setEnabled(step2_enabled)
         self.idt_output_bit_depth_combo.setEnabled(step2_enabled)
         self.ocio_display_label.setEnabled(step2_enabled)
