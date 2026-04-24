@@ -1,7 +1,7 @@
 {
 	"$schema": "https://www.ptgui.com/schemas/project_v54.schema.json",
 	"contenttype": "com.ptgui.project_pro",
-	"software": "PTGui Pro 13.5",
+	"software": "PTGui Pro 13.7",
 	"fileversion": 54,
 	"compatibleversion": 6,
 	"compatibleapplication": "PTGui 11",

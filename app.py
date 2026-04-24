@@ -236,7 +236,7 @@ class WorkerThread(QThread):
         self.ptgui_sun_template_path = Path(ptgui_sun_template_path) if ptgui_sun_template_path else None
         self.ptgui_theta_template_path = Path(ptgui_theta_template_path) if ptgui_theta_template_path else None
         self.ptgui_theta_raw_template_path = (
-            Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_raw.pts"
+            Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_for_raw.pts"
         )
         self.ptgui_template_override_path = (
             Path(ptgui_template_override_path) if ptgui_template_override_path else None
@@ -898,7 +898,7 @@ class WorkerThread(QThread):
         ptgui_input_sources,
     ):
         unresolved = []
-        skipped_charts = []  # list of (chart_export_dir, detail) for shots skipped due to planning failure
+        skipped_charts = []  # list of (chart_export_dir, detail, status) for skipped chart stitches
         chart_jobs = []
         chart_export_dirs = sorted(
             [Path(export_dir) for export_dir in ptgui_inputs.keys() if self._is_chart_footage_path(export_dir)],
@@ -3037,15 +3037,15 @@ class WorkerThread(QThread):
                 self.progress_update.emit(
                     "\n[警告] 以下の chart ショットは CHJ2 chart stitch をスキップしました。必要なら手動で確認してください："
                 )
-                for chart_dir, reason in skipped_chart_dirs:
-                    self.progress_update.emit(f"  - {Path(chart_dir).parent.name}: {reason}")
+                for chart_dir, reason, stitch_status in skipped_chart_dirs:
+                    self.progress_update.emit(f"  - {Path(chart_dir).parent.name} [{stitch_status}]: {reason}")
 
             self.progress_update.emit("\n✓ 処理完了")
 
             if skipped_chart_dirs:
                 output_lines.append("[警告] 以下の chart ショットは CHJ2 chart stitch をスキップしました。必要なら手動で確認してください：")
-                for chart_dir, reason in skipped_chart_dirs:
-                    output_lines.append(f"  - {Path(chart_dir).parent.name}: {reason}")
+                for chart_dir, reason, stitch_status in skipped_chart_dirs:
+                    output_lines.append(f"  - {Path(chart_dir).parent.name} [{stitch_status}]: {reason}")
 
             result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
             self.finished.emit(True, result_msg)
@@ -3149,7 +3149,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _build_ptgui_theta_raw_template_path():
-        return str(Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_raw.pts")
+        return str(Path(__file__).resolve().parent / "data" / "ptgui" / "thetaz1_template_for_raw.pts")
 
     @staticmethod
     def _build_common_ocio_config_path():
