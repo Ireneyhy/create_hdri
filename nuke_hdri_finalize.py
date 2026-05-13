@@ -7,6 +7,13 @@ from pathlib import Path
 import nuke
 
 
+FINAL_COLORSPACE = (
+    os.environ.get("K_HDRI_FINAL_OCIO_SPACE")
+    or os.environ.get("K_HDRI_OCIO_OUT_SPACE")
+    or "ACEScg"
+).strip()
+
+
 def _set_knob(node_name, knob_name, value):
     node = nuke.toNode(node_name)
     if not node:
@@ -16,6 +23,86 @@ def _set_knob(node_name, knob_name, value):
         raise RuntimeError(f"Knob not found: {node_name}.{knob_name}")
     knob.setValue(value)
     return node
+
+
+def _colorspace_candidates(colorspace):
+    colorspace = str(colorspace or "").strip()
+    candidates = []
+    preferred = ("scene_linear", "ACEScg") if colorspace == "ACEScg" else (colorspace, "scene_linear", "ACEScg")
+    for value in (*preferred, "ACES - ACEScg", "lin_ap1"):
+        if value and value not in candidates:
+            candidates.append(value)
+    return candidates
+
+
+def _option_token(value):
+    return str(value or "").split("\t", 1)[0].strip()
+
+
+def _set_colorspace_knob(node, knob_name, candidates):
+    knob = node.knob(knob_name)
+    if not knob:
+        return None
+
+    try:
+        values = [str(v) for v in (knob.values() or [])]
+    except Exception:
+        values = []
+
+    for candidate in candidates:
+        if values and candidate not in values and candidate not in {_option_token(v) for v in values}:
+            continue
+        try:
+            knob.setValue(candidate)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _describe_colorspace_knobs(node):
+    details = []
+    for knob_name in ("colorspace", "ocioColorspace", "in_colorspace", "out_colorspace"):
+        knob = node.knob(knob_name)
+        if not knob:
+            continue
+        try:
+            value = knob.value()
+        except Exception:
+            value = "<unreadable>"
+        try:
+            values = [str(v) for v in (knob.values() or [])]
+        except Exception:
+            values = []
+        if values:
+            details.append(f"{knob_name}={value!r} options={values[:8]!r}")
+        else:
+            details.append(f"{knob_name}={value!r}")
+    return "; ".join(details) if details else "no known colorspace knobs"
+
+
+def _set_node_colorspace(node, colorspace=FINAL_COLORSPACE, required=False):
+    """Pin OCIO read/write colorspace to ACEScg instead of template file-rule defaults."""
+    candidates = _colorspace_candidates(colorspace)
+    applied = []
+    for knob_name in ("colorspace", "ocioColorspace", "in_colorspace", "out_colorspace"):
+        chosen = _set_colorspace_knob(node, knob_name, candidates)
+        if chosen:
+            applied.append((knob_name, chosen))
+
+    if not applied and required:
+        raise RuntimeError(
+            f"Could not set colorspace on {node.name()} to any of: {', '.join(candidates)}"
+        )
+    if applied:
+        detail = ", ".join(f"{name}={value}" for name, value in applied)
+        print(f"[INFO] {node.name()} colorspace pinned: {detail}")
+    else:
+        print(
+            f"[WARNING] {node.name()} colorspace not explicitly pinned; "
+            f"requested={colorspace!r}; {_describe_colorspace_knobs(node)}"
+        )
+    return bool(applied)
 
 
 def _set_xy_knob(node_name, knob_name, x, y):
@@ -92,6 +179,7 @@ def _configure_write_nodes(output_dir, stem_prefix):
     main_write = nuke.toNode("Write1")
     if not main_write:
         raise RuntimeError("Template missing Write1")
+    _set_node_colorspace(main_write)
     main_write["file"].setValue(_write_path(output_dir, f"{stem_prefix}_master"))
 
     crop = nuke.toNode("Crop1")
@@ -125,9 +213,10 @@ def _configure_write_nodes(output_dir, stem_prefix):
         write.setInput(0, reformat)
         write["file_type"].setValue("exr")
         write["datatype"].setValue("32 bit float")
-        write["compression"].setValue("PIZ Wavelet (32 scanlines)")
+        write["compression"].setValue("Zip (1 scanline)")
         write["create_directories"].setValue(True)
         write["file"].setValue(_write_path(output_dir, f"{stem_prefix}_{label}"))
+        _set_node_colorspace(write)
         write.setXYpos(xpos, ypos + 70)
         writes.append(write.name())
         xpos += 220
@@ -158,6 +247,9 @@ def main():
 
     read_normal = _set_knob("Read2", "file", Path(normal_exr).as_posix())
     read_sun = _set_knob("Read3", "file", Path(sun_exr).as_posix())
+    _set_node_colorspace(read_normal)
+    _set_node_colorspace(read_sun)
+    print(f"[INFO] Final HDRI OCIO colorspace: {FINAL_COLORSPACE}")
 
     width = int(read_normal.width())
     height = int(read_normal.height())
@@ -171,7 +263,7 @@ def main():
 
     write_nodes = _configure_write_nodes(output_dir, output_stem)
 
-    autosave = output_dir / f"{output_stem}_autosave.nk"
+    autosave = output_dir / f"{output_stem}_sun_cmp.nk"
     nuke.scriptSaveAs(autosave.as_posix(), overwrite=1)
     print(f"[INFO] Saved shot script: {autosave}")
 

@@ -42,7 +42,7 @@
 			"exrparams": {
 				"alphamode": "withalpha",
 				"bitdepth": "half",
-				"compression": "PIZ",
+				"compression": "ZIP",
 				"zipcompressionlevel": 4,
 				"dwacompressionlevel": 4.5e1
 			},

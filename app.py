@@ -207,11 +207,6 @@ class WorkerThread(QThread):
         auto_step4_chj2=False,
         chj2_mode=False,
         delete_step1_after_step2=False,
-        step1_nuke_exe=None,
-        step1_nuke_render_enabled=False,
-        step1_nuke_render_format="tiff",
-        step1_nuke_render_bit_depth="32",
-        step1_delete_base_tiff_after_nuke=False,
         *,
         final_normal_exr=None,
         final_sun_exr=None,
@@ -251,13 +246,6 @@ class WorkerThread(QThread):
         self.chj2_mode = bool(chj2_mode)
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self.delete_step1_after_step2 = bool(delete_step1_after_step2)
-        self.step1_nuke_exe = Path(step1_nuke_exe) if step1_nuke_exe else None
-        self.step1_nuke_render_enabled = bool(step1_nuke_render_enabled)
-        self.step1_nuke_render_format = self._normalize_step1_render_format(step1_nuke_render_format)
-        self.step1_nuke_render_bit_depth = self._normalize_step1_render_bit_depth(step1_nuke_render_bit_depth)
-        if self.step1_nuke_render_format == "tiff" and self.step1_nuke_render_bit_depth == "16":
-            self.step1_nuke_render_bit_depth = "32"
-        self.step1_delete_base_tiff_after_nuke = bool(step1_delete_base_tiff_after_nuke)
         self.final_normal_exr = Path(final_normal_exr) if final_normal_exr else None
         self.final_sun_exr = Path(final_sun_exr) if final_sun_exr else None
         self.final_template_path = Path(final_template_path) if final_template_path else None
@@ -316,32 +304,6 @@ class WorkerThread(QThread):
         if fmt == "tiff":
             return "TIFF 16-bit" if depth == "16" else "TIFF 32-bit float"
         return "EXR 16-bit half" if depth == "16" else "EXR 32-bit float"
-
-    @staticmethod
-    def _normalize_step1_render_format(value):
-        text = str(value or "tiff").strip().lower()
-        return "exr" if text == "exr" else "tiff"
-
-    @staticmethod
-    def _normalize_step1_render_bit_depth(value):
-        text = str(value or "32").strip().lower()
-        return "16" if text == "16" else "32"
-
-    def _step1_render_suffix(self):
-        fmt = self.step1_nuke_render_format
-        depth = self.step1_nuke_render_bit_depth
-        return f"_nuke_{fmt}{depth}"
-
-    def _step1_render_extension(self):
-        return ".exr" if self.step1_nuke_render_format == "exr" else ".tiff"
-
-    def _step1_render_label(self):
-        fmt = "EXR" if self.step1_nuke_render_format == "exr" else "TIFF"
-        if self.step1_nuke_render_format == "exr":
-            depth_label = "16-bit half" if self.step1_nuke_render_bit_depth == "16" else "32-bit float"
-        else:
-            depth_label = "16-bit" if self.step1_nuke_render_bit_depth == "16" else "32-bit float"
-        return f"{fmt} {depth_label}"
 
     def request_abort(self):
         self._abort = True
@@ -1156,74 +1118,6 @@ class WorkerThread(QThread):
             return str(nuke_exe)
         return None
 
-    def _resolve_step1_nuke_exe(self):
-        if self.step1_nuke_exe and self.step1_nuke_exe.is_file():
-            return str(self.step1_nuke_exe)
-        if self.shared_nuke_exe and self.shared_nuke_exe.is_file():
-            return str(self.shared_nuke_exe)
-        nuke_versions = self.config.find_nuke_versions()
-        _nuke_label, nuke_exe = select_preferred_nuke_version(nuke_versions)
-        if nuke_exe:
-            return str(nuke_exe)
-        return None
-
-    def _render_step1_with_nuke(self, nuke_exe, source_tiff, raw_path):
-        source_tiff = Path(source_tiff)
-        raw_path = Path(raw_path)
-        convert_script = Path(__file__).absolute().parent / "nuke_convert.py"
-        if not convert_script.is_file():
-            self.progress_update.emit(f"  Step1 Nukeレンダースクリプト未検出: {convert_script}")
-            return None
-
-        output_path = source_tiff.with_name(
-            f"{source_tiff.stem}{self._step1_render_suffix()}{self._step1_render_extension()}"
-        )
-        if output_path.exists():
-            try:
-                output_path.unlink()
-            except Exception:
-                pass
-
-        nuke_cmd = [
-            str(nuke_exe),
-            "-t",
-            str(convert_script),
-            "--format",
-            self.step1_nuke_render_format,
-            "--bit-depth",
-            self.step1_nuke_render_bit_depth,
-            str(source_tiff),
-            str(output_path),
-        ]
-        ok = run_command(
-            nuke_cmd,
-            f"Nuke(Step1 {self._step1_render_label()} render)",
-            capture_output=True,
-            isolate_qt=True,
-            should_abort=self.is_aborted,
-        )
-        if not ok:
-            return None
-        if not output_path.is_file():
-            return None
-
-        # Keep camera metadata on converted output for downstream Step3 metadata injection.
-        self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {output_path.name}")
-        run_exiftool(self.config, raw_path, output_path)
-
-        should_keep_base_for_step2 = self.run_step2 and self.idt_mode and self.step1_nuke_render_format == "exr"
-        if self.step1_delete_base_tiff_after_nuke and should_keep_base_for_step2:
-            self.progress_update.emit("  Step1 base TIFF保持: Step2(IDT) で使用するため削除をスキップ")
-        elif self.step1_delete_base_tiff_after_nuke:
-            try:
-                if source_tiff.is_file():
-                    source_tiff.unlink()
-                    self.progress_update.emit(f"  Step1 base TIFF削除: {source_tiff.name}")
-            except Exception as e:
-                self.progress_update.emit(f"  Step1 base TIFF削除失敗: {source_tiff.name} ({e})")
-
-        return output_path
-
     def _run_nuke_merge(self, nuke_exe, output_dir, input_dir=None):
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1336,7 +1230,7 @@ class WorkerThread(QThread):
             output_dir / f"{base}_4k.exr",
             output_dir / f"{base}_2k.exr",
             output_dir / f"{base}_1k.exr",
-            output_dir / f"{base}_autosave.nk",
+            output_dir / f"{base}_sun_cmp.nk",
         ]
 
     def _resolve_final_output_stem_without_overwrite(self, output_dir, stem):
@@ -1374,6 +1268,9 @@ class WorkerThread(QThread):
             env.pop(var, None)
         # Pass stem via env to avoid Nuke CLI parsing values like "0224-1126" as frame range.
         env["K_HDRI_FINAL_OUTPUT_STEM"] = output_stem
+        env["K_HDRI_FINAL_OCIO_SPACE"] = self.ocio_output_space or "ACEScg"
+        if self.idt_ocioz_path and self.idt_ocioz_path.is_file():
+            env["K_HDRI_OCIO_CONFIG"] = str(self.idt_ocioz_path)
 
         self.progress_update.emit(f"  Final comp normal: {normal_exr}")
         self.progress_update.emit(f"  Final comp sun: {sun_exr}")
@@ -2087,12 +1984,6 @@ class WorkerThread(QThread):
             if self.run_step1:
                 # Stage 1: RAW -> TIFF
                 self._emit_log_divider("Step 1/3: 現像（RAW→TIFF）開始")
-                step1_nuke_exe = None
-                if self.step1_nuke_render_enabled:
-                    step1_nuke_exe = self._resolve_step1_nuke_exe()
-                    if not step1_nuke_exe:
-                        self.finished.emit(False, "Step 1 failed: Nuke追加レンダー用のNuke実行ファイルが見つかりません。")
-                        return
                 for i, raw_path in enumerate(raw_files, 1):
                     self._check_abort()
                     directory = raw_path.parent
@@ -2139,25 +2030,6 @@ class WorkerThread(QThread):
                     if used_libraw:
                         self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {final_tiff.name}")
                         run_exiftool(self.config, raw_path, final_tiff)
-
-                    base_tiff = final_tiff
-                    if self.step1_nuke_render_enabled:
-                        self.progress_update.emit(f"  Nuke追加レンダー: {final_tiff.name} -> {self._step1_render_label()}")
-                        rendered_output = self._render_step1_with_nuke(step1_nuke_exe, final_tiff, raw_path)
-                        if not rendered_output:
-                            self.finished.emit(False, f"Step 1 failed: Nuke追加レンダーに失敗しました: {raw_path.name}")
-                            return
-                        if (
-                            self.run_step2
-                            and self.idt_mode
-                            and Path(rendered_output).suffix.lower() == ".exr"
-                        ):
-                            self.progress_update.emit(
-                                "  Step2(IDT)有効のため、Step1のNuke EXRは追加出力のみ扱い（Step2入力はbase TIFF）"
-                            )
-                            final_tiff = base_tiff
-                        else:
-                            final_tiff = rendered_output
 
                     raw_items.append((raw_path, final_tiff, export_dir))
                     self.progress_update.emit(f"✓ Step1作成: {raw_path.name}")
@@ -2299,9 +2171,12 @@ class WorkerThread(QThread):
                                 ocio_in,
                                 str(acescg_output),
                             ]
+                            env = os.environ.copy()
+                            env["K_HDRI_OCIO_CONFIG"] = str(self.idt_ocioz_path)
                             ok = run_command(
                                 nuke_cmd,
                                 f"Nuke(IDT→{self.ocio_output_space} {output_label})",
+                                env=env,
                                 capture_output=True,
                                 isolate_qt=True,
                                 should_abort=self.is_aborted,
@@ -3017,8 +2892,6 @@ class WorkerThread(QThread):
                     output_lines.append("  - Rec.2020 TIFF (Darktable)")
                 else:
                     output_lines.append("  - LibRaw base TIFF (16-bit)")
-                    if self.step1_nuke_render_enabled:
-                        output_lines.append(f"  - Nuke render {self._step1_render_label()}")
             if self.run_step2 and self.idt_mode:
                 if self.auto_step4_chj2:
                     output_lines.append(
@@ -3282,31 +3155,6 @@ class MainWindow(QMainWindow):
             )
         self.workflow_combo.currentIndexChanged.connect(self.on_workflow_changed)
         workflow_layout.addWidget(self.workflow_combo)
-        self.step1_nuke_render_checkbox = QCheckBox("Nukeで追加レンダーを実行")
-        self.step1_nuke_render_checkbox.setChecked(False)
-        self.step1_nuke_render_checkbox.toggled.connect(self.on_step1_nuke_render_toggled)
-        workflow_layout.addWidget(self.step1_nuke_render_checkbox)
-        self.step1_nuke_options_widget = QWidget()
-        step1_nuke_options_layout = QVBoxLayout(self.step1_nuke_options_widget)
-        step1_nuke_options_layout.setContentsMargins(16, 0, 0, 0)
-        step1_render_format_label = QLabel("Step1 Nuke出力フォーマット")
-        step1_nuke_options_layout.addWidget(step1_render_format_label)
-        self.step1_nuke_format_combo = QComboBox()
-        self.step1_nuke_format_combo.addItem("TIFF", "tiff")
-        self.step1_nuke_format_combo.addItem("EXR", "exr")
-        self.step1_nuke_format_combo.currentIndexChanged.connect(self.on_step1_nuke_format_changed)
-        step1_nuke_options_layout.addWidget(self.step1_nuke_format_combo)
-        step1_render_bit_depth_label = QLabel("Step1 Nuke出力ビット深度")
-        step1_nuke_options_layout.addWidget(step1_render_bit_depth_label)
-        self.step1_nuke_bit_depth_combo = QComboBox()
-        self.step1_nuke_bit_depth_combo.currentIndexChanged.connect(self.refresh_output_preview_labels)
-        step1_nuke_options_layout.addWidget(self.step1_nuke_bit_depth_combo)
-        self._refresh_step1_nuke_bit_depth_options()
-        self.step1_delete_base_tiff_checkbox = QCheckBox("追加レンダー後にLibRawの16-bit TIFFを削除")
-        self.step1_delete_base_tiff_checkbox.setChecked(False)
-        self.step1_delete_base_tiff_checkbox.toggled.connect(self.refresh_output_preview_labels)
-        step1_nuke_options_layout.addWidget(self.step1_delete_base_tiff_checkbox)
-        workflow_layout.addWidget(self.step1_nuke_options_widget)
         self.workflow_group.setLayout(workflow_layout)
         layout.addWidget(self.workflow_group)
 
@@ -3805,14 +3653,6 @@ class MainWindow(QMainWindow):
         self._refresh_idt_output_bit_depth_options()
         self.refresh_output_preview_labels()
 
-    def on_step1_nuke_format_changed(self):
-        self._refresh_step1_nuke_bit_depth_options()
-        self.refresh_output_preview_labels()
-
-    def on_step1_nuke_render_toggled(self, _checked):
-        self.update_step_sections_enabled()
-        self.refresh_output_preview_labels()
-
     def on_preview_section_toggled(self, _checked):
         self.update_step_sections_enabled()
         self.refresh_output_preview_labels()
@@ -3831,20 +3671,6 @@ class MainWindow(QMainWindow):
         idx = self.idt_output_bit_depth_combo.findData(selected_depth)
         self.idt_output_bit_depth_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.idt_output_bit_depth_combo.blockSignals(False)
-
-    def _refresh_step1_nuke_bit_depth_options(self):
-        selected_format = self.step1_nuke_format_combo.currentData()
-        selected_depth = self.step1_nuke_bit_depth_combo.currentData()
-        self.step1_nuke_bit_depth_combo.blockSignals(True)
-        self.step1_nuke_bit_depth_combo.clear()
-        if selected_format == "exr":
-            self.step1_nuke_bit_depth_combo.addItem("16-bit half", "16")
-            self.step1_nuke_bit_depth_combo.addItem("32-bit float", "32")
-        else:
-            self.step1_nuke_bit_depth_combo.addItem("32-bit float", "32")
-        idx = self.step1_nuke_bit_depth_combo.findData(selected_depth)
-        self.step1_nuke_bit_depth_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.step1_nuke_bit_depth_combo.blockSignals(False)
 
     @staticmethod
     def _display_step_state(enabled):
@@ -3925,20 +3751,6 @@ class MainWindow(QMainWindow):
                     f"Step 1 [{self._display_step_state(run_step1)}]: ベース TIFF 16-bit "
                     "| カメラ/RAW（THETA Z1 は Rec.2020 Transfer）"
                 )
-                if self.step1_nuke_render_checkbox.isChecked():
-                    nuke_fmt = str(self.step1_nuke_format_combo.currentData() or "tiff").strip().lower()
-                    nuke_depth = self._normalized_bit_depth_value(
-                        self.step1_nuke_bit_depth_combo.currentData(),
-                        default="32",
-                    )
-                    if nuke_fmt == "tiff":
-                        nuke_depth = "32"
-                    step1_text += (
-                        f" + Nuke 追加レンダー {self._format_depth_label(nuke_fmt, nuke_depth)} "
-                        "（カラースペース: パススルー/RAW）"
-                    )
-                    if self.step1_delete_base_tiff_checkbox.isChecked():
-                        step1_text += " [ベースTIFF削除: ON]"
         else:
             step1_text = f"Step 1 [{self._display_step_state(run_step1)}]: 実行しません"
         self.preview_step1_label.setText(step1_text)
@@ -4075,14 +3887,6 @@ class MainWindow(QMainWindow):
             self.step4_only_checkbox.setChecked(False)
             run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         self.workflow_combo.setEnabled(run_step1)
-        self.step1_nuke_render_checkbox.setEnabled(run_step1)
-        step1_nuke_opts_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
-        self.step1_nuke_options_widget.setVisible(step1_nuke_opts_enabled)
-        self.step1_nuke_format_combo.setEnabled(step1_nuke_opts_enabled)
-        self.step1_nuke_bit_depth_combo.setEnabled(step1_nuke_opts_enabled)
-        if not step1_nuke_opts_enabled and self.step1_delete_base_tiff_checkbox.isChecked():
-            self.step1_delete_base_tiff_checkbox.setChecked(False)
-        self.step1_delete_base_tiff_checkbox.setEnabled(step1_nuke_opts_enabled)
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
         if not step2_enabled and self.delete_step1_after_step2_checkbox.isChecked():
@@ -4283,17 +4087,6 @@ class MainWindow(QMainWindow):
         step4_allowed = self.show_preset_combo.currentData() == "chj2"
         chj2_mode = step4_allowed
         auto_step4_chj2 = run_step4 and step4_allowed and (run_step1 or run_step2 or run_step3)
-        step1_nuke_render_enabled = run_step1 and self.step1_nuke_render_checkbox.isChecked()
-        step1_nuke_render_format = str(self.step1_nuke_format_combo.currentData() or "tiff").strip().lower()
-        step1_nuke_render_bit_depth = str(self.step1_nuke_bit_depth_combo.currentData() or "32").strip()
-        if step1_nuke_render_format not in ("tiff", "exr"):
-            step1_nuke_render_format = "tiff"
-        if step1_nuke_render_bit_depth not in ("16", "32"):
-            step1_nuke_render_bit_depth = "32"
-        if step1_nuke_render_format == "tiff":
-            step1_nuke_render_bit_depth = "32"
-        step1_delete_base_tiff_after_nuke = step1_nuke_render_enabled and self.step1_delete_base_tiff_checkbox.isChecked()
-        step1_nuke_exe = None
         stitch_engine = self.stitch_engine_combo.currentData() if run_step3 else None
         stitch_nuke_exe = None
         shared_nuke_exe = None
@@ -4359,7 +4152,6 @@ class MainWindow(QMainWindow):
 
         needs_nuke = (
             (run_step2 and apply_ocio)
-            or step1_nuke_render_enabled
             or (run_step3 and stitch_engine == "nuke_merge")
             or run_step4
         )
@@ -4407,22 +4199,6 @@ class MainWindow(QMainWindow):
                 idt_output_format = "exr"
             if idt_output_bit_depth not in ("16", "32"):
                 idt_output_bit_depth = "16"
-
-        if step1_nuke_render_enabled:
-            step1_nuke_exe = shared_nuke_exe
-            if not step1_nuke_exe or not Path(step1_nuke_exe).is_file():
-                QMessageBox.critical(
-                    self, "Step1 Nukeレンダーエラー",
-                    "Step1 で Nuke追加レンダーを選択しましたが、Nuke 実行ファイルが見つかりません。"
-                )
-                return
-            convert_script = Path(__file__).absolute().parent / "nuke_convert.py"
-            if not convert_script.is_file():
-                QMessageBox.critical(
-                    self, "Step1 Nukeレンダーエラー",
-                    f"Nukeレンダースクリプトが見つかりません:\n{convert_script}"
-                )
-                return
 
         # Validate darktable if selected
         if workflow == "darktable":
@@ -4515,7 +4291,7 @@ class MainWindow(QMainWindow):
             return None
 
         uses_libraw = run_step1 and (apply_ocio or workflow != "darktable")
-        requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui") or step1_nuke_render_enabled
+        requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui")
         missing_tools = []
 
         if uses_libraw:
@@ -4593,12 +4369,6 @@ class MainWindow(QMainWindow):
                 self.log_text.append("IDT auto-override: CHJ2 full auto では *_sun を TIFF 32-bit float で出力\n")
             if self.delete_step1_after_step2_checkbox.isChecked():
                 self.log_text.append("Step2後に Step1 TIFF を削除: ON\n")
-        if run_step1 and step1_nuke_render_enabled:
-            format_label = "EXR" if step1_nuke_render_format == "exr" else "TIFF"
-            depth_label = "16-bit" if step1_nuke_render_bit_depth == "16" else "32-bit"
-            self.log_text.append(f"Step1 Nuke追加レンダー: {format_label} / {depth_label}\n")
-            if step1_delete_base_tiff_after_nuke:
-                self.log_text.append("Step1: 追加レンダー後にLibRaw 16-bit TIFFを削除: ON\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
@@ -4643,11 +4413,6 @@ class MainWindow(QMainWindow):
             auto_step4_chj2=auto_step4_chj2,
             chj2_mode=chj2_mode,
             delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
-            step1_nuke_exe=step1_nuke_exe,
-            step1_nuke_render_enabled=step1_nuke_render_enabled,
-            step1_nuke_render_format=step1_nuke_render_format,
-            step1_nuke_render_bit_depth=step1_nuke_render_bit_depth,
-            step1_delete_base_tiff_after_nuke=step1_delete_base_tiff_after_nuke,
             final_normal_exr=final_normal_exr,
             final_sun_exr=final_sun_exr,
             final_template_path=final_template_path,

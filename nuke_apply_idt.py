@@ -17,6 +17,7 @@ Notes:
 - It does not apply any show LMT / RGC; those should be separate policy decisions.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -33,8 +34,9 @@ def main(argv):
             "<input1> <ocio_in1> <output1> [<input2> <ocio_in2> <output2> ...]"
         )
 
-    ocioz_path = (Path(__file__).resolve().parent / "data" / "ocio" /
-                  "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz")
+    default_ocioz_path = (Path(__file__).resolve().parent / "data" / "ocio" /
+                          "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz")
+    ocioz_path = Path(os.environ.get("K_HDRI_OCIO_CONFIG") or default_ocioz_path)
     working = argv[1]
     ocio_out = argv[2]
     default_format = "exr"

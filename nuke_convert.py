@@ -5,6 +5,7 @@ Usage (called via `NukeXX.X -t`):
   nuke_convert.py [--format tiff|exr] [--bit-depth 16|32] <input> <output>
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -24,7 +25,13 @@ def _normalize_label(value):
 
 
 def _configure_ocio_root():
-    ocioz_path = Path(__file__).resolve().parent / "data" / "ocio" / "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz"
+    default_ocioz_path = (
+        Path(__file__).resolve().parent
+        / "data"
+        / "ocio"
+        / "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz"
+    )
+    ocioz_path = Path(os.environ.get("K_HDRI_OCIO_CONFIG") or default_ocioz_path)
     if not ocioz_path.is_file():
         return None
     root = nuke.root()
