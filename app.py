@@ -4344,6 +4344,13 @@ class MainWindow(QMainWindow):
 
         uses_libraw = run_step1 and (apply_ocio or workflow != "darktable")
         requires_exiftool = uses_libraw or run_step2 or (run_step3 and stitch_engine == "ptgui")
+        ocio_output_space = self._current_ocio_output_space().lower()
+        requires_oiiotool = (
+            run_step2
+            and apply_ocio
+            and idt_output_format == "exr"
+            and ocio_output_space in {"acescg", "aces - acescg", "lin_ap1", "scene_linear"}
+        )
         missing_tools = []
 
         if uses_libraw:
@@ -4355,6 +4362,14 @@ class MainWindow(QMainWindow):
             exiftool_error = _tool_missing_message(self.config.exiftool, "exiftool")
             if exiftool_error:
                 missing_tools.append(exiftool_error)
+
+        if requires_oiiotool:
+            oiiotool_error = _tool_missing_message("oiiotool", "oiiotool")
+            if oiiotool_error:
+                missing_tools.append(
+                    oiiotool_error
+                    + "\nACEScg EXR の chromaticities 付与に必要です。"
+                )
 
         if auto_step4_chj2:
             try:
@@ -4369,7 +4384,7 @@ class MainWindow(QMainWindow):
         if missing_tools:
             message = (
                 "\n\n".join(missing_tools)
-                + "\n\nTIFF メタデータを維持できないため処理を中止します。"
+                + "\n\n必要な画像メタデータを維持できないため処理を中止します。"
             )
             QMessageBox.warning(self, "必須ツール未検出", message)
             return
