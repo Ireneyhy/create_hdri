@@ -25,6 +25,19 @@ def _set_knob(node_name, knob_name, value):
     return node
 
 
+def _configure_ocio_from_env():
+    ocio_path = str(os.environ.get("OCIO") or "").strip()
+    if not ocio_path:
+        raise RuntimeError("OCIO env var is not set. Final comp requires the launcher-provided OCIO config.")
+
+    path = Path(ocio_path)
+    if not path.is_file():
+        raise RuntimeError(f"OCIO env var points to missing config: {path}")
+
+    print(f"[INFO] Using OCIO config from environment: {path}")
+    return path
+
+
 def _colorspace_candidates(colorspace):
     colorspace = str(colorspace or "").strip()
     candidates = []
@@ -242,6 +255,7 @@ def main():
     )
 
     nuke.scriptOpen(template_nk)
+    _configure_ocio_from_env()
     print(f"[INFO] Opened template: {template_nk}")
     print(f"[INFO] Output stem: {output_stem}")
 

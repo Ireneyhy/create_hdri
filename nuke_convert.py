@@ -25,20 +25,15 @@ def _normalize_label(value):
 
 
 def _configure_ocio_root():
-    default_ocioz_path = (
-        Path(__file__).resolve().parent
-        / "data"
-        / "ocio"
-        / "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz"
-    )
-    ocioz_path = Path(os.environ.get("K_HDRI_OCIO_CONFIG") or default_ocioz_path)
+    ocio_env = str(os.environ.get("OCIO") or "").strip()
+    if not ocio_env:
+        raise SystemExit("OCIO env var is not set. This tool requires the launcher-provided OCIO config.")
+    ocioz_path = Path(ocio_env)
     if not ocioz_path.is_file():
-        return None
+        raise SystemExit(f"OCIO config not found: {ocioz_path}")
     root = nuke.root()
     try:
         root["colorManagement"].setValue("OCIO")
-        root["OCIO_config"].setValue("custom")
-        root["customOCIOConfigPath"].setValue(str(ocioz_path))
         return ocioz_path
     except Exception:
         return None

@@ -19,6 +19,13 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).absolute().parent
 LOG_DIR = SCRIPT_DIR / "_logs"
 _SUPPRESSED_REPEAT_LOG_KEYS = set()
+ACESCG_ICC_PROFILE = SCRIPT_DIR / "data" / "darktable" / "color" / "out" / "ACEScg-elle-V4-g10.icc"
+ACESCG_CHROMATICITIES = (
+    "0.712994,0.293003,"
+    "0.164997,0.830005,"
+    "0.128008,0.0440015,"
+    "0.321679,0.337671"
+)
 
 
 def _get_k_tools_root():
@@ -948,6 +955,107 @@ def embed_exr_metadata(source_raw, target_exr, exiftool_path):
             return False
     except Exception as e:
         logging.warning(f"Failed to embed EXR metadata: {e}")
+        return False
+
+
+def tag_exr_acescg_chromaticities(target_exr):
+    """Assign ACEScg/AP1 chromaticities metadata to an EXR without color conversion."""
+    target_path = Path(target_exr)
+    if target_path.suffix.lower() != ".exr":
+        return False
+    if not target_path.is_file():
+        logging.warning(f"EXR chromaticities tag skipped, file not found: {target_path}")
+        return False
+
+    oiiotool = shutil.which("oiiotool")
+    if not oiiotool:
+        logging.warning("oiiotool not found. Skipping ACEScg chromaticities tag.")
+        return False
+
+    cmd = [
+        oiiotool,
+        "--nosoftwareattrib",
+        str(target_path),
+        "--attrib:type=float[8]",
+        "chromaticities",
+        ACESCG_CHROMATICITIES,
+        "-o",
+        str(target_path),
+    ]
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        if key.upper() == "OCIO" or key.upper().startswith("OCIO_"):
+            env.pop(key, None)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=True,
+        )
+        if result.stderr:
+            logging.debug(result.stderr.strip())
+        logging.info(f"Assigned ACEScg chromaticities to EXR: {target_path.name}")
+        return True
+    except subprocess.CalledProcessError as e:
+        logging.warning(f"Failed to assign ACEScg chromaticities: {target_path} (exit={e.returncode})")
+        if e.stdout:
+            logging.warning(e.stdout.strip())
+        if e.stderr:
+            logging.warning(e.stderr.strip())
+        return False
+
+
+def tag_tiff_acescg_icc(config, target_tiff, icc_profile_path=None):
+    """Assign ACEScg ICC profile metadata to a TIFF without color conversion."""
+    target_path = Path(target_tiff)
+    if target_path.suffix.lower() not in {".tif", ".tiff"}:
+        return False
+    if not target_path.is_file():
+        logging.warning(f"TIFF ICC tag skipped, file not found: {target_path}")
+        return False
+    if isinstance(config.exiftool, Path) and not config.exiftool.is_file():
+        logging.warning(f"exiftool not found: {config.exiftool}. Skipping ICC profile tag.")
+        return False
+
+    profile_path = Path(icc_profile_path) if icc_profile_path else ACESCG_ICC_PROFILE
+    if not profile_path.is_file():
+        logging.warning(f"ACEScg ICC profile not found: {profile_path}. Skipping ICC profile tag.")
+        return False
+
+    cmd = [
+        str(config.exiftool),
+        "-overwrite_original",
+        "-m",
+        f"-icc_profile<={profile_path}",
+        "-EXIF:ColorSpace#=65535",
+        str(target_path),
+    ]
+    try:
+        process = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        if process.stdout:
+            logging.debug(process.stdout.strip())
+        if process.stderr:
+            logging.warning(process.stderr.strip())
+        logging.info(f"Assigned ACEScg ICC profile to TIFF: {target_path.name}")
+        return True
+    except FileNotFoundError:
+        logging.warning(f"exiftool not found: {cmd[0]}. Skipping ICC profile tag.")
+        return False
+    except subprocess.CalledProcessError as e:
+        logging.warning(f"Failed to assign ACEScg ICC profile: {target_path}")
+        if e.stdout:
+            logging.warning(e.stdout.strip())
+        if e.stderr:
+            logging.warning(e.stderr.strip())
         return False
 
 

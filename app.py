@@ -49,7 +49,8 @@ import qdarktheme
 from create_hdri_core import (
     Config, setup_logging, run_command, process_with_libraw,
     run_exiftool, run_ptgui_stitch, build_output_basename,
-    read_source_exposure_metadata,
+    read_source_exposure_metadata, tag_exr_acescg_chromaticities,
+    tag_tiff_acescg_icc,
 )
 from create_hdri_darktable import process_with_darktable
 import logging
@@ -267,6 +268,10 @@ class WorkerThread(QThread):
         self.ocio_working_space = (
             os.environ.get("K_HDRI_OCIO_WORKING_SPACE", self.ocio_output_space) or self.ocio_output_space
         ).strip()
+
+    def _is_acescg_idt_output(self):
+        space = str(self.ocio_output_space or "").strip().lower()
+        return space in {"acescg", "aces - acescg", "lin_ap1", "scene_linear"}
 
     @staticmethod
     def _normalize_idt_output_format(value):
@@ -515,7 +520,12 @@ class WorkerThread(QThread):
         return f"`{status}`"
 
     def _derive_shot_report_markdown_path(self, entry, fallback_dir=None):
-        root_dir = derive_hdri_root_dir() or Path(fallback_dir or self.dng_dir or Path.cwd())
+        dev_report_dir = str(entry.get("report_dir") or "").strip() if self.is_dev_session else ""
+        root_dir = (
+            Path(dev_report_dir)
+            if dev_report_dir
+            else derive_hdri_root_dir() or Path(fallback_dir or self.dng_dir or Path.cwd())
+        )
         root_dir = Path(root_dir)
 
         bucket = str(entry.get("sequence_bucket") or "").strip()
@@ -525,6 +535,27 @@ class WorkerThread(QThread):
         else:
             filename = f"{_sanitize_report_name(self._entry_tree_label(entry)) or 'shot'}.md"
         return root_dir / filename
+
+    @staticmethod
+    def _create_hdri_export_dir_from_path(path_value):
+        if not path_value:
+            return None
+        path_obj = Path(path_value)
+        candidates = [path_obj] + list(path_obj.parents)
+        for candidate in candidates:
+            name = str(candidate.name or "").lower()
+            if name == "create_hdri_exported" or name.startswith("create_hdri_exported_"):
+                return candidate
+        return None
+
+    def _dev_report_dir_for_paths(self, *path_values):
+        if not self.is_dev_session:
+            return None
+        for path_value in path_values:
+            report_dir = self._create_hdri_export_dir_from_path(path_value)
+            if report_dir:
+                return str(report_dir)
+        return None
 
     def _build_shot_report_markdown(self, entry):
         lines = [
@@ -569,16 +600,27 @@ class WorkerThread(QThread):
 
     def _write_shot_reports(self, report_entries, *, fallback_dir=None):
         report_paths = []
+        skipped_success_reports = 0
         for entry in report_entries or []:
             if not self._should_write_shot_report(entry):
+                skipped_success_reports += 1
+                self._emit_progress_log(
+                    "  Auto composite report skipped: "
+                    f"{self._entry_tree_label(entry)} "
+                    "(Final=COMPOSED, Chart=STITCHED)"
+                )
                 continue
             report_path = self._derive_shot_report_markdown_path(entry, fallback_dir=fallback_dir)
             report_text = self._build_shot_report_markdown(entry)
             write_text_report(report_path, report_text)
-            self.progress_update.emit(f"  Auto composite report: {report_path}")
+            self._emit_progress_log(f"  Auto composite report: {report_path}")
             report_paths.append(report_path)
 
         if not report_paths:
+            if skipped_success_reports:
+                self._emit_progress_log(
+                    "  Auto composite report: no markdown written because all report entries were successful."
+                )
             return None
         if len(report_paths) == 1:
             return str(report_paths[0])
@@ -1137,12 +1179,9 @@ class WorkerThread(QThread):
         ]
         for var in qt_vars:
             env.pop(var, None)
-        # Nuke merge should rely on template OCIO settings only.
         ocio_vars = [k for k in list(env.keys()) if k.upper() == "OCIO" or k.upper().startswith("OCIO_")]
         for var in ocio_vars:
             env.pop(var, None)
-        if self.nuke_merge_ocio_path:
-            env["OCIO"] = str(self.nuke_merge_ocio_path)
 
         self.progress_update.emit(f"  Nuke Merge input: {input_dir}")
         self.progress_update.emit(f"  Nuke Merge output: {output_dir}")
@@ -1269,8 +1308,6 @@ class WorkerThread(QThread):
         # Pass stem via env to avoid Nuke CLI parsing values like "0224-1126" as frame range.
         env["K_HDRI_FINAL_OUTPUT_STEM"] = output_stem
         env["K_HDRI_FINAL_OCIO_SPACE"] = self.ocio_output_space or "ACEScg"
-        if self.idt_ocioz_path and self.idt_ocioz_path.is_file():
-            env["K_HDRI_OCIO_CONFIG"] = str(self.idt_ocioz_path)
 
         self.progress_update.emit(f"  Final comp normal: {normal_exr}")
         self.progress_update.emit(f"  Final comp sun: {sun_exr}")
@@ -1715,6 +1752,7 @@ class WorkerThread(QThread):
         if not pairs:
             report_path = None
             fallback_bucket = derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None
+            dev_report_dir = self._dev_report_dir_for_paths(exr_candidates[0] if exr_candidates else None)
             report_entries = []
             for key in sorted(chart_status_by_key.keys()):
                 chart_stitch, chart_detail = self._format_chart_report_status(chart_status_by_key.get(key))
@@ -1729,6 +1767,7 @@ class WorkerThread(QThread):
                     "final_status": "NO_PAIR",
                     "detail": "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません" + (f" | chart: {chart_detail}" if chart_detail else ""),
                     "output_dir": "",
+                    "report_dir": dev_report_dir,
                 })
             if not report_entries:
                 report_entries.append({
@@ -1742,6 +1781,7 @@ class WorkerThread(QThread):
                     "final_status": "NO_PAIR",
                     "detail": "_bracket / _bracket_sun の Step3 EXR ペアが見つかりません",
                     "output_dir": "",
+                    "report_dir": dev_report_dir,
                 })
             report_path = self._write_shot_reports(
                 report_entries,
@@ -1773,6 +1813,7 @@ class WorkerThread(QThread):
             chart_stitch, chart_detail = self._format_chart_report_status(chart_status_by_key.get(key))
             if not normal_exr or not sun_exr:
                 skipped_count += 1
+                dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr, key)
                 report_entries.append({
                     "pair_key": key,
                     "sequence_bucket": sequence_bucket,
@@ -1784,6 +1825,7 @@ class WorkerThread(QThread):
                     "final_status": "SKIPPED",
                     "detail": "normal/sun のペアが同時に存在しないため未実行" + (f" | chart: {chart_detail}" if chart_detail else ""),
                     "output_dir": "",
+                    "report_dir": dev_report_dir,
                 })
                 continue
 
@@ -1804,6 +1846,7 @@ class WorkerThread(QThread):
             )
             if ok:
                 composed_count += 1
+                dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr)
                 report_entries.append({
                     "pair_key": key,
                     "sequence_bucket": sequence_bucket,
@@ -1815,9 +1858,11 @@ class WorkerThread(QThread):
                     "final_status": "COMPOSED",
                     "detail": "",
                     "output_dir": self._compact_report_path(output_dir),
+                    "report_dir": dev_report_dir,
                 })
             else:
                 failed_count += 1
+                dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr)
                 report_entries.append({
                     "pair_key": key,
                     "sequence_bucket": sequence_bucket,
@@ -1829,6 +1874,7 @@ class WorkerThread(QThread):
                     "final_status": "FAILED",
                     "detail": detail + (f" | chart: {chart_detail}" if chart_detail else ""),
                     "output_dir": self._compact_report_path(output_dir),
+                    "report_dir": dev_report_dir,
                 })
 
         report_path = self._write_shot_reports(
@@ -1841,12 +1887,18 @@ class WorkerThread(QThread):
                 f"Step 4(auto) completed with failures: composed={composed_count}, "
                 f"skipped={skipped_count}, failed={failed_count}"
             )
+            self._emit_progress_log(f"  {msg}")
             return False, msg, report_path
 
         msg = (
             f"Step 4(auto) completed: composed={composed_count}, "
             f"skipped={skipped_count}, failed={failed_count}"
         )
+        if report_path:
+            self._emit_progress_log(f"  Step 4(auto) report: {report_path}")
+        else:
+            self._emit_progress_log("  Step 4(auto) report: skipped for success-only result.")
+        self._emit_progress_log(f"  {msg}")
         return True, msg, report_path
 
     def run(self):
@@ -2171,12 +2223,10 @@ class WorkerThread(QThread):
                                 ocio_in,
                                 str(acescg_output),
                             ]
-                            env = os.environ.copy()
-                            env["K_HDRI_OCIO_CONFIG"] = str(self.idt_ocioz_path)
                             ok = run_command(
                                 nuke_cmd,
                                 f"Nuke(IDT→{self.ocio_output_space} {output_label})",
-                                env=env,
+                                env=os.environ.copy(),
                                 capture_output=True,
                                 isolate_qt=True,
                                 should_abort=self.is_aborted,
@@ -2202,6 +2252,22 @@ class WorkerThread(QThread):
                             f"  EXIF コピー: {Path(exif_source).name} → {acescg_output.name}"
                         )
                         run_exiftool(self.config, str(exif_source), str(acescg_output))
+                        if self._is_acescg_idt_output():
+                            suffix = acescg_output.suffix.lower()
+                            if suffix == ".exr":
+                                self.progress_update.emit(
+                                    f"  ACEScg chromaticities 付与: {acescg_output.name}"
+                                )
+                                if not tag_exr_acescg_chromaticities(acescg_output):
+                                    self.finished.emit(False, f"Step 2 failed: ACEScg chromaticities を付与できませんでした ({acescg_output.name})")
+                                    return
+                            elif suffix in {".tif", ".tiff"}:
+                                self.progress_update.emit(
+                                    f"  ACEScg ICC profile 付与: {acescg_output.name}"
+                                )
+                                if not tag_tiff_acescg_icc(self.config, acescg_output):
+                                    self.finished.emit(False, f"Step 2 failed: ACEScg ICC profile を付与できませんでした ({acescg_output.name})")
+                                    return
                         step2_outputs_by_source[Path(source_path)] = acescg_output
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
@@ -2947,7 +3013,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = Config()
         self.show_ocioz_path = self._build_show_ocioz_path()
-        self.show_ocio_display_name = "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1"
+        self.show_ocio_display_name = Path(self.show_ocioz_path).name if self.show_ocioz_path else "(OCIO env var is not set)"
         self.common_ocio_config_path = self._build_common_ocio_config_path()
         self.ptgui_xe5_template_path = self._build_ptgui_template_path()
         self.ptgui_xe5_sun_template_path = self._build_ptgui_sun_template_path()
@@ -2995,12 +3061,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _build_show_ocioz_path():
-        return str(
-            Path(__file__).resolve().parent
-            / "data"
-            / "ocio"
-            / "fn-nuke_kassen-config-v1.0.0_aces-v1.3_ocio-v2.1.ocioz",
-        )
+        return str(os.environ.get("OCIO") or "").strip()
 
     @staticmethod
     def _build_ptgui_template_path():
@@ -4093,7 +4154,7 @@ class MainWindow(QMainWindow):
         nuke_merge_ocio_path = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
-        ocioz_path = self.ocioz_path if apply_ocio else None
+        ocioz_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
         queued_input_dirs = getattr(self, "_queued_input_dirs", None)
         if queued_input_dirs:
             all_input_dirs = [str(d).strip() for d in queued_input_dirs if str(d).strip()]
@@ -4249,15 +4310,6 @@ class MainWindow(QMainWindow):
                     "Nuke Merge には Nuke 実行ファイルが必要です。IDTバックエンドで Nuke を選択するか、Nuke をインストールしてください。",
                 )
                 return
-            if self.nuke_merge_ocio_env_path:
-                nuke_merge_ocio_path = self.nuke_merge_ocio_env_path
-                if not Path(nuke_merge_ocio_path).is_file():
-                    QMessageBox.warning(
-                        self,
-                        "OCIO Config Error",
-                        f"COMMON preset の OCIO config が見つかりません:\n{nuke_merge_ocio_path}",
-                    )
-                    return
 
         if run_step4 and (not auto_step4_chj2) and (not self.final_sun_exr_input.text().strip()):
             self._auto_fill_final_sun_exr_from_normal()
@@ -4373,8 +4425,6 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
             self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
-        if run_step3 and stitch_engine == "nuke_merge" and nuke_merge_ocio_path:
-            self.log_text.append(f"Nuke Merge OCIO: {nuke_merge_ocio_path}\n")
         if run_step3 and chj2_mode:
             self.log_text.append("CHJ2 stitch filter: X-E5 以外の入力は Step3 でスキップ\n")
         if run_step4:
@@ -4388,7 +4438,14 @@ class MainWindow(QMainWindow):
                 if final_output_dir:
                     self.log_text.append(f"Final output dir: {final_output_dir}\n")
 
-        if run_step2 and apply_ocio and ocioz_path:
+        if run_step2 and apply_ocio:
+            if not ocioz_path:
+                QMessageBox.critical(
+                    self,
+                    "OCIO Config Error",
+                    "OCIO env var is not set. CHJ2 IDT requires the launcher-provided OCIO config.",
+                )
+                return
             if not Path(ocioz_path).is_file():
                 QMessageBox.critical(
                     self,
