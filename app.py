@@ -220,7 +220,7 @@ class WorkerThread(QThread):
         final_template_path=None,
         final_output_dir=None,
         idt_mode=False,
-        idt_ocioz_path=None,
+        idt_ocio_config_path=None,
         idt_backend_pref=None,
         idt_nuke_exe=None,
         idt_output_format="exr",
@@ -258,7 +258,7 @@ class WorkerThread(QThread):
         self.final_template_path = Path(final_template_path) if final_template_path else None
         self.final_output_dir = Path(final_output_dir) if final_output_dir else None
         self.idt_mode = idt_mode
-        self.idt_ocioz_path = Path(idt_ocioz_path) if idt_ocioz_path else None
+        self.idt_ocio_config_path = Path(idt_ocio_config_path) if idt_ocio_config_path else None
         self.idt_backend_pref = idt_backend_pref
         self.idt_nuke_exe = idt_nuke_exe
         self.idt_output_format = self._normalize_idt_output_format(idt_output_format)
@@ -2150,8 +2150,8 @@ class WorkerThread(QThread):
             idt_tool = None
             if self.run_step2 and self.idt_mode:
                 self._check_abort()
-                if not self.idt_ocioz_path or not self.idt_ocioz_path.is_file():
-                    self.finished.emit(False, "IDT mode enabled but OCIOZ path is not set/valid")
+                if not self.idt_ocio_config_path or not self.idt_ocio_config_path.is_file():
+                    self.finished.emit(False, "IDT mode enabled but OCIO config path is not set/valid")
                     return
 
                 idt_tool, tool_path = self._resolve_idt_tool()
@@ -3018,8 +3018,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.config = Config()
-        self.show_ocioz_path = self._build_show_ocioz_path()
-        self.show_ocio_display_name = Path(self.show_ocioz_path).name if self.show_ocioz_path else "(OCIO env var is not set)"
+        self.show_ocio_config_path = self._build_show_ocio_config_path()
+        self.show_ocio_display_name = Path(self.show_ocio_config_path).name if self.show_ocio_config_path else "(OCIO env var is not set)"
         self.common_ocio_config_path = self._build_common_ocio_config_path()
         self.ptgui_xe5_template_path = self._build_ptgui_template_path()
         self.ptgui_xe5_sun_template_path = self._build_ptgui_sun_template_path()
@@ -3027,9 +3027,7 @@ class MainWindow(QMainWindow):
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
-        ui_verbose_env = str(os.environ.get("K_HDRI_UI_VERBOSE_LOG", "") or "").strip().lower()
-        force_ui_verbose = ui_verbose_env in {"1", "true", "yes", "on"}
-        self.compact_ui_log = (not self.is_dev_session) and (not force_ui_verbose)
+        self.compact_ui_log = not self.is_dev_session
         self._suppressed_progress_lines = 0
         self._auto_set_path_steps = False
         self._nuke_combo_preset_locked = False
@@ -3066,7 +3064,7 @@ class MainWindow(QMainWindow):
         event.accept()
 
     @staticmethod
-    def _build_show_ocioz_path():
+    def _build_show_ocio_config_path():
         return str(os.environ.get("OCIO") or "").strip()
 
     @staticmethod
@@ -3351,7 +3349,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.step4_group)
 
         # Store OCIO path
-        self.ocioz_path = self.show_ocioz_path
+        self.ocio_config_path = self.show_ocio_config_path
 
         # Progress Bar
         self.progress_bar = QProgressBar()
@@ -3582,7 +3580,7 @@ class MainWindow(QMainWindow):
             if self.nuke_combo.count() > 0:
                 self.nuke_combo.setCurrentIndex(0)
 
-            self.ocioz_path = self.show_ocioz_path
+            self.ocio_config_path = self.show_ocio_config_path
             self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
             self.nuke_merge_ocio_env_path = None
             if self.original_ocio_env is None:
@@ -3599,7 +3597,7 @@ class MainWindow(QMainWindow):
             self.step4_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
             self.stitch_engine_combo.setCurrentIndex(1)  # Nuke Merge
-            self.ocioz_path = self.show_ocioz_path
+            self.ocio_config_path = self.show_ocio_config_path
             self.nuke_merge_ocio_env_path = self.common_ocio_config_path
             self.ocio_display_label.setText(f"OCIO Config: {self.common_ocio_config_path or '(K_SHOW is not set)'}")
             if self.common_ocio_config_path:
@@ -3617,7 +3615,7 @@ class MainWindow(QMainWindow):
             ptgui_index = self.stitch_engine_combo.findData("ptgui")
             if ptgui_index >= 0:
                 self.stitch_engine_combo.setCurrentIndex(ptgui_index)
-            self.ocioz_path = self.show_ocioz_path
+            self.ocio_config_path = self.show_ocio_config_path
             self.nuke_merge_ocio_env_path = None
             self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
             if self.original_ocio_env is None:
@@ -4160,7 +4158,7 @@ class MainWindow(QMainWindow):
         nuke_merge_ocio_path = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
-        ocioz_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
+        ocio_config_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
         queued_input_dirs = getattr(self, "_queued_input_dirs", None)
         if queued_input_dirs:
             all_input_dirs = [str(d).strip() for d in queued_input_dirs if str(d).strip()]
@@ -4460,18 +4458,18 @@ class MainWindow(QMainWindow):
                     self.log_text.append(f"Final output dir: {final_output_dir}\n")
 
         if run_step2 and apply_ocio:
-            if not ocioz_path:
+            if not ocio_config_path:
                 QMessageBox.critical(
                     self,
                     "OCIO Config Error",
                     "OCIO env var is not set. CHJ2 IDT requires the launcher-provided OCIO config.",
                 )
                 return
-            if not Path(ocioz_path).is_file():
+            if not Path(ocio_config_path).is_file():
                 QMessageBox.critical(
                     self,
                     "OCIO Config Error",
-                    f"OCIO config not found:\n{ocioz_path}",
+                    f"OCIO config not found:\n{ocio_config_path}",
                 )
                 return
 
@@ -4496,7 +4494,7 @@ class MainWindow(QMainWindow):
             final_template_path=final_template_path,
             final_output_dir=final_output_dir,
             idt_mode=apply_ocio,
-            idt_ocioz_path=ocioz_path,
+            idt_ocio_config_path=ocio_config_path,
             idt_backend_pref=idt_backend_pref,
             idt_nuke_exe=idt_nuke_exe,
             idt_output_format=idt_output_format,

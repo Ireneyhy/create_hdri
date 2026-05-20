@@ -28,13 +28,13 @@ def _configure_ocio_root():
     ocio_env = str(os.environ.get("OCIO") or "").strip()
     if not ocio_env:
         raise SystemExit("OCIO env var is not set. This tool requires the launcher-provided OCIO config.")
-    ocioz_path = Path(ocio_env)
-    if not ocioz_path.is_file():
-        raise SystemExit(f"OCIO config not found: {ocioz_path}")
+    ocio_config_path = Path(ocio_env)
+    if not ocio_config_path.is_file():
+        raise SystemExit(f"OCIO config not found: {ocio_config_path}")
     root = nuke.root()
     try:
         root["colorManagement"].setValue("OCIO")
-        return ocioz_path
+        return ocio_config_path
     except Exception:
         return None
 

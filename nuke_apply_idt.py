@@ -37,7 +37,7 @@ def main(argv):
     ocio_env = str(os.environ.get("OCIO") or "").strip()
     if not ocio_env:
         raise SystemExit("OCIO env var is not set. This tool requires the launcher-provided OCIO config.")
-    ocioz_path = Path(ocio_env)
+    ocio_config_path = Path(ocio_env)
     working = argv[1]
     ocio_out = argv[2]
     default_format = "exr"
@@ -69,8 +69,8 @@ def main(argv):
         break
     triplets = argv[idx:]
 
-    if not ocioz_path.exists():
-        raise SystemExit(f"OCIOZ not found: {ocioz_path}")
+    if not ocio_config_path.exists():
+        raise SystemExit(f"OCIO config not found: {ocio_config_path}")
 
     # Root OCIO configuration. If OCIO is set in the launch environment,
     # Nuke owns the config path and the in-app config controls may be disabled.
@@ -79,7 +79,7 @@ def main(argv):
         r["colorManagement"].setValue("OCIO")
     except Exception:
         pass
-    print(f"[INFO] Using OCIO config from environment: {ocioz_path}")
+    print(f"[INFO] Using OCIO config from environment: {ocio_config_path}")
 
     # Working space / viewer defaults
     # Note: knobs are present in Nuke OCIO mode; values must exist in config.
