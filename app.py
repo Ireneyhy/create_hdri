@@ -111,7 +111,13 @@ def derive_sequence_bucket_from_path(path_value):
     sequence_name = derive_sequence_name_from_path(path_value)
     if not sequence_name:
         return None
-    sequence_bucket = sequence_name.split("_", 1)[1] if "_" in sequence_name else sequence_name
+    prj_code = str(os.environ.get("K_PRJ_CODE", "") or "").strip()
+    prefix = f"{prj_code}_" if prj_code else ""
+    sequence_bucket = (
+        sequence_name[len(prefix):]
+        if prefix and sequence_name.startswith(prefix)
+        else sequence_name
+    )
     return sequence_bucket or None
 
 
