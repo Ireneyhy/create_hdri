@@ -377,20 +377,43 @@ class WorkerThread(QThread):
         return str(model).strip().upper()
 
     @staticmethod
-    def _is_chart_footage_path(path_value):
+    def _footage_part_kind(part_text):
+        lower = str(part_text or "").strip().lower()
+        if re.search(r"_bracket_sun\d*$", lower):
+            return "bracket_sun"
+        if re.search(r"_chart\d*$", lower):
+            return "chart"
+        if re.search(r"_bracket\d*$", lower):
+            return "bracket"
+        if re.search(r"_sun\d*$", lower):
+            return "sun"
+        return None
+
+    @classmethod
+    def _path_has_footage_kind(cls, path_value, kind):
         try:
             parts = Path(path_value).parts
         except Exception:
             parts = str(path_value).replace("\\", "/").split("/")
-        return any(str(part).lower().endswith("_chart") for part in parts if str(part))
+        return any(cls._footage_part_kind(part) == kind for part in parts if str(part))
+
+    @staticmethod
+    def _chart_part_as_bracket(part_text):
+        text = str(part_text)
+        return re.sub(r"_chart(\d*)$", r"_bracket\1", text, flags=re.IGNORECASE)
+
+    @staticmethod
+    def _normal_bracket_part_as_sun(part_text):
+        text = str(part_text)
+        return re.sub(r"_bracket(\d*)$", r"_bracket_sun\1", text, flags=re.IGNORECASE)
+
+    @staticmethod
+    def _is_chart_footage_path(path_value):
+        return WorkerThread._path_has_footage_kind(path_value, "chart")
 
     @staticmethod
     def _is_sun_footage_path(path_value):
-        try:
-            parts = Path(path_value).parts
-        except Exception:
-            parts = str(path_value).replace("\\", "/").split("/")
-        return any(str(part).lower().endswith("_sun") for part in parts if str(part))
+        return WorkerThread._path_has_footage_kind(path_value, "sun") or WorkerThread._path_has_footage_kind(path_value, "bracket_sun")
 
     @staticmethod
     def _is_generated_export_dir_name(name):
@@ -415,8 +438,8 @@ class WorkerThread(QThread):
                 continue
             if lower.startswith("step1_") or lower.startswith("step2_") or lower.startswith("step3_"):
                 continue
-            if chart_as_bracket and lower.endswith("_chart"):
-                text = f"{text[:-len('_chart')]}_bracket"
+            if chart_as_bracket and self._footage_part_kind(text) == "chart":
+                text = self._chart_part_as_bracket(text)
             text = self._normalize_pair_part(text)
             key_parts.append(text)
         return "/".join(key_parts).strip("/")
@@ -1566,7 +1589,7 @@ class WorkerThread(QThread):
                 if not text:
                     continue
                 if re.match(r"^\d{8}_\d{4}_.+", text):
-                    if text.lower().endswith("_chart"):
+                    if self._footage_part_kind(text) == "chart":
                         preferred = text
                         break
                     if fallback is None:
@@ -1577,7 +1600,7 @@ class WorkerThread(QThread):
         if preferred:
             return preferred
         if fallback:
-            return fallback if fallback.lower().endswith("_chart") else f"{fallback}_chart"
+            return fallback if self._footage_part_kind(fallback) == "chart" else f"{fallback}_chart"
         return "chart"
 
     def _cleanup_chart_ptgui_side_outputs(self, export_dir):
@@ -1671,19 +1694,18 @@ class WorkerThread(QThread):
     @staticmethod
     def _normalize_pair_part(part_text):
         text = str(part_text)
-        lower = text.lower()
-        if lower.endswith("_bracket_sun"):
-            return text[:-4]
-        if lower.endswith("_sun"):
-            return text[:-4]
+        if re.search(r"_bracket_sun\d*$", text, flags=re.IGNORECASE):
+            return re.sub(r"_sun(\d*)$", r"\1", text, flags=re.IGNORECASE)
+        if re.search(r"_sun\d*$", text, flags=re.IGNORECASE):
+            return re.sub(r"_sun(\d*)$", r"\1", text, flags=re.IGNORECASE)
         return text
 
     @staticmethod
     def _classify_bracket_pair_role(path_value):
-        parts = [str(p).lower() for p in Path(path_value).parts]
-        if any(part.endswith("_bracket_sun") for part in parts):
+        parts = [str(p) for p in Path(path_value).parts]
+        if any(WorkerThread._footage_part_kind(part) == "bracket_sun" for part in parts):
             return "sun"
-        if any(part.endswith("_bracket") and not part.endswith("_bracket_sun") for part in parts):
+        if any(WorkerThread._footage_part_kind(part) == "bracket" for part in parts):
             return "normal"
         return None
 
@@ -2342,7 +2364,7 @@ class WorkerThread(QThread):
                         ptgui_export_dir.mkdir(parents=True, exist_ok=True)
                     step3_run_export_dirs[export_root] = ptgui_export_dir
                     step3_export_is_sun[ptgui_export_dir] = any(
-                        str(part).lower().endswith("_sun") or str(part).lower().endswith("_chart")
+                        self._footage_part_kind(part) in {"sun", "bracket_sun", "chart"}
                         for part in export_root.parts
                     )
                     return ptgui_export_dir
@@ -3522,9 +3544,8 @@ class MainWindow(QMainWindow):
         out_parts = []
         for part in parts:
             text = str(part)
-            low = text.lower()
-            if low.endswith("_bracket") and not low.endswith("_bracket_sun"):
-                out_parts.append(f"{text}_sun")
+            if WorkerThread._footage_part_kind(text) == "bracket":
+                out_parts.append(WorkerThread._normal_bracket_part_as_sun(text))
                 replaced = True
             else:
                 out_parts.append(text)
@@ -4079,14 +4100,11 @@ class MainWindow(QMainWindow):
         if not text:
             return None
         parts = [part for part in text.split("/") if part]
-        is_sun = any(part.lower().endswith("_sun") for part in parts)
-        if is_sun:
+        if any(WorkerThread._footage_part_kind(part) in {"sun", "bracket_sun"} for part in parts):
             return "sun"
-        is_chart = any(part.lower().endswith("_chart") for part in parts)
-        if is_chart:
+        if any(WorkerThread._footage_part_kind(part) == "chart" for part in parts):
             return "chart"
-        is_bracket = any(part.lower().endswith("_bracket") for part in parts)
-        if is_bracket:
+        if any(WorkerThread._footage_part_kind(part) == "bracket" for part in parts):
             return "bracket"
 
         # Parent folder input support:
@@ -4103,22 +4121,24 @@ class MainWindow(QMainWindow):
         try:
             for current_root, dirnames, _filenames in os.walk(root):
                 scanned_dirs += 1
-                current_name = Path(current_root).name.lower()
-                if current_name.endswith("_sun"):
+                current_name = Path(current_root).name
+                current_kind = WorkerThread._footage_part_kind(current_name)
+                if current_kind in {"sun", "bracket_sun"}:
                     return "sun"
-                if current_name.endswith("_chart"):
+                if current_kind == "chart":
                     return "chart"
-                if current_name.endswith("_bracket"):
+                if current_kind == "bracket":
                     saw_bracket_descendant = True
 
                 pruned = []
                 for dirname in dirnames:
                     lowered = dirname.lower()
-                    if lowered.endswith("_sun"):
+                    dirname_kind = WorkerThread._footage_part_kind(dirname)
+                    if dirname_kind in {"sun", "bracket_sun"}:
                         return "sun"
-                    if lowered.endswith("_chart"):
+                    if dirname_kind == "chart":
                         saw_chart_descendant = True
-                    if lowered.endswith("_bracket"):
+                    if dirname_kind == "bracket":
                         saw_bracket_descendant = True
                     # Skip generated output trees and hidden dirs while scanning.
                     if lowered.startswith("create_hdri_exported") or lowered.startswith("."):
