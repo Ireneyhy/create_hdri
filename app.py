@@ -420,6 +420,44 @@ class WorkerThread(QThread):
         text = str(name or "").strip().lower()
         return text.startswith("create_hdri_exported")
 
+    @staticmethod
+    def _is_shot_time_bucket_part(name):
+        return bool(re.match(r"^\d{8}_\d{4}_.+", str(name or "").strip()))
+
+    @classmethod
+    def _final_stem_from_image_path(cls, path_value):
+        if not path_value:
+            return None
+        try:
+            parts = [str(p).strip() for p in Path(path_value).parts if str(p).strip()]
+        except Exception:
+            parts = [p.strip() for p in str(path_value).replace("\\", "/").split("/") if p.strip()]
+        if not parts:
+            return None
+
+        lower_parts = [p.lower() for p in parts]
+        if "hdr" in lower_parts:
+            hdr_idx = lower_parts.index("hdr")
+            scoped_parts = parts[hdr_idx + 2:] if hdr_idx + 2 < len(parts) else []
+        else:
+            scoped_parts = []
+
+        for part in (scoped_parts or parts):
+            if cls._is_shot_time_bucket_part(part):
+                return part
+
+        for part in scoped_parts:
+            lower = part.lower()
+            if lower == "old":
+                continue
+            if cls._is_generated_export_dir_name(part):
+                continue
+            if lower.startswith("step1_") or lower.startswith("step2_") or lower.startswith("step3_"):
+                continue
+            return part
+
+        return None
+
     def _build_chart_pair_key(self, path_value, *, chart_as_bracket=False):
         try:
             parts = self._parts_after_hdr(path_value)
@@ -1258,34 +1296,17 @@ class WorkerThread(QThread):
         except Exception:
             output_dir_name = ""
 
-        # Preferred naming when output folder follows show convention:
-        #   CHJ2_0224-1126 -> 0224-1126_4k.exr (and _master/_2k/_1k)
+        for path_value in (normal_exr, sun_exr):
+            stem = self._final_stem_from_image_path(path_value)
+            if stem:
+                return stem
+
+        # Last-resort naming when only the output folder follows show convention:
+        #   CHJ2_0224-1126 or 0224-1126 -> 0224-1126_4k.exr
         if output_dir_name:
-            match = re.search(r"(\d{4}-\d{4})$", output_dir_name)
+            match = re.search(r"(\d{4}-\d{2,4})$", output_dir_name)
             if match:
                 return match.group(1)
-
-        def _candidates(path_obj):
-            p = Path(path_obj)
-            items = [p.stem]
-            for parent in p.parents:
-                if parent.name:
-                    items.append(parent.name)
-            return items
-
-        for candidate in _candidates(normal_exr):
-            text = str(candidate).strip()
-            if not text or text.lower() == "step3_ptgui":
-                continue
-            if len(text) >= 8 and text[:8].isdigit() and "_" in text:
-                return text
-
-        for candidate in _candidates(sun_exr):
-            text = str(candidate).strip()
-            if not text or text.lower() == "step3_ptgui":
-                continue
-            if len(text) >= 8 and text[:8].isdigit() and "_" in text:
-                return text
 
         return "hdr_sun_merge"
 
@@ -1378,6 +1399,94 @@ class WorkerThread(QThread):
             return False, detail
 
         return True, ""
+
+    @staticmethod
+    def _metadata_tool_env():
+        env = os.environ.copy()
+        for key in list(env.keys()):
+            if key.upper() == "OCIO" or key.upper().startswith("OCIO_"):
+                env.pop(key, None)
+        return env
+
+    def _run_oiiotool_image_export(self, input_image, output_path, *, size=None):
+        oiiotool = shutil.which("oiiotool")
+        if not oiiotool:
+            return False, "oiiotool が PATH にありません"
+
+        cmd = [
+            oiiotool,
+            "--nosoftwareattrib",
+            str(input_image),
+        ]
+        if size:
+            cmd.extend(["--resize", size])
+        cmd.extend([
+            "-d",
+            "float",
+            "--compression",
+            "zip",
+            "-o",
+            str(output_path),
+        ])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._metadata_tool_env(),
+            )
+        except Exception as e:
+            return False, f"oiiotool 実行例外: {e}"
+
+        if proc.returncode != 0:
+            detail = f"oiiotool プロセスが異常終了しました (exit={proc.returncode})"
+            if proc.stderr:
+                detail += f": {proc.stderr.strip()}"
+            return False, detail
+        return True, ""
+
+    def _run_final_panorama_export(self, source_image, output_dir=None):
+        source_image = Path(source_image)
+        if not source_image.is_file():
+            return False, f"panorama source not found: {source_image}", None
+
+        output_dir = Path(output_dir) if output_dir else None
+        if not output_dir and self.is_dev_session:
+            output_dir = source_image.parent
+        if not output_dir:
+            output_dir = derive_step4_output_dir_from_normal_exr(source_image)
+        if not output_dir:
+            output_dir = source_image.parent
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        base_stem = self._derive_final_output_stem(source_image, None, output_dir)
+        output_stem = self._resolve_final_output_stem_without_overwrite(output_dir, base_stem)
+        targets = {
+            "master": (output_dir / f"{output_stem}_master.exr", None),
+            "4k": (output_dir / f"{output_stem}_4k.exr", "4096x2048"),
+            "2k": (output_dir / f"{output_stem}_2k.exr", "2048x1024"),
+            "1k": (output_dir / f"{output_stem}_1k.exr", "1024x512"),
+        }
+
+        self.progress_update.emit(f"  Final panorama source: {source_image}")
+        self.progress_update.emit(f"  Final panorama output: {output_dir}")
+        if output_stem != base_stem:
+            self.progress_update.emit(
+                f"  Final panorama stem: {output_stem} (既存ファイル回避: base={base_stem})"
+            )
+        else:
+            self.progress_update.emit(f"  Final panorama stem: {output_stem}")
+
+        for label, (target_path, size) in targets.items():
+            ok, detail = self._run_oiiotool_image_export(source_image, target_path, size=size)
+            if not ok:
+                return False, f"{label} export failed: {detail}", output_dir
+            self.progress_update.emit(f"  Final panorama {label}: {target_path}")
+
+        return True, "", output_dir
 
     def _find_existing_tiff(self, raw_path):
         parent_dir = raw_path.parent
@@ -1714,7 +1823,15 @@ class WorkerThread(QThread):
         key = self._build_chart_pair_key(batch_dir)
         return key or str(batch_dir)
 
-    def _find_latest_step3_exr_candidates(self, step3_dirs=None):
+    def _is_final_panorama_source(self, exr_path):
+        batch_dir = self._step3_batch_dir_from_exr(exr_path)
+        if self._is_chart_footage_path(batch_dir) or self._is_chart_footage_path(exr_path):
+            return False
+        role = self._classify_bracket_pair_role(batch_dir) or self._classify_bracket_pair_role(exr_path)
+        return role != "sun"
+
+    def _find_latest_step3_exr_candidates(self, step3_dirs=None, suffixes=(".exr",)):
+        suffix_set = {str(s).lower() for s in (suffixes or (".exr",))}
         candidates = []
         if step3_dirs is None:
             scan_dirs = sorted(self.dng_dir.rglob("step3_ptgui*"), key=lambda p: str(p))
@@ -1733,51 +1850,87 @@ class WorkerThread(QThread):
         for step3_dir in scan_dirs:
             if not step3_dir.is_dir():
                 continue
-            exr_files = sorted(
-                [p for p in step3_dir.iterdir() if p.is_file() and p.suffix.lower() == ".exr"],
+            image_files = sorted(
+                [p for p in step3_dir.iterdir() if p.is_file() and p.suffix.lower() in suffix_set],
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
-            if exr_files:
-                candidates.append(exr_files[0])
+            if image_files:
+                candidates.append(image_files[0])
         return candidates
+
+    def _export_step3_panoramas_to_final_sets(self, step3_dirs=None):
+        self._emit_log_divider("Step 3 post: panorama final-set export", "-")
+        exr_candidates = self._find_latest_step3_exr_candidates(
+            step3_dirs=step3_dirs,
+            suffixes=(".exr", ".tif", ".tiff"),
+        )
+        export_sources = [p for p in exr_candidates if self._is_final_panorama_source(p)]
+        if not export_sources:
+            return True, "No Step3 panorama image found for final-set export.", []
+
+        exported_dirs = []
+        failed = []
+        for source_exr in sorted(export_sources, key=lambda p: str(p)):
+            ok, detail, output_dir = self._run_final_panorama_export(source_exr)
+            if ok:
+                exported_dirs.append(output_dir)
+            else:
+                failed.append(f"{source_exr}: {detail}")
+
+        if failed:
+            return False, "\n".join(failed), exported_dirs
+        return True, f"Exported {len(exported_dirs)} panorama final set(s).", exported_dirs
 
     def _run_auto_chj2_final_composite(self, step3_dirs=None, chart_status_by_key=None):
         nuke_exe = self._resolve_stitch_nuke_exe()
-        if not nuke_exe:
-            return False, "Step 4(auto) failed: Nuke 実行ファイルが見つかりません。", None
-        if not self.config.final_hdri_nuke_script.is_file():
-            return False, f"Step 4(auto) failed: script not found: {self.config.final_hdri_nuke_script}", None
-        if not self.final_template_path or not self.final_template_path.is_file():
-            return False, f"Step 4(auto) failed: template not found: {self.final_template_path}", None
 
         self._emit_log_divider("Step 4/4: CHJ2 auto final composite 開始")
-        self.progress_update.emit(f"  Step4 Nuke executable: {nuke_exe}")
-        self.progress_update.emit(f"  Step4 template: {self.final_template_path}")
+        if nuke_exe:
+            self.progress_update.emit(f"  Step4 Nuke executable: {nuke_exe}")
+        else:
+            self.progress_update.emit("  Step4 Nuke executable: not found (sun composite pairs will fail)")
+        if self.final_template_path and self.final_template_path.is_file():
+            self.progress_update.emit(f"  Step4 template: {self.final_template_path}")
+        else:
+            self.progress_update.emit("  Step4 template: not set/found (normal-only panorama export can still run)")
         if step3_dirs is not None:
             self.progress_update.emit("  Step4 auto source: この実行で生成した Step3 出力のみを対象にします")
-        exr_candidates = self._find_latest_step3_exr_candidates(step3_dirs=step3_dirs)
+        exr_candidates = self._find_latest_step3_exr_candidates(
+            step3_dirs=step3_dirs,
+            suffixes=(".exr", ".tif", ".tiff"),
+        )
         chart_status_by_key = chart_status_by_key or {}
         if not exr_candidates:
             if step3_dirs is not None:
-                return False, "Step 4(auto) failed: この実行で生成した step3_ptgui の EXR が見つかりません。", None
-            return False, "Step 4(auto) failed: step3_ptgui の EXR が見つかりません。", None
+                return False, "Step 4(auto) failed: この実行で生成した step3_ptgui の画像が見つかりません。", None
+            return False, "Step 4(auto) failed: step3_ptgui の画像が見つかりません。", None
 
         pairs = {}
+        single_panoramas = {}
         ignored_non_bracket = 0
         for exr_path in exr_candidates:
             batch_dir = self._step3_batch_dir_from_exr(exr_path)
             role = self._classify_bracket_pair_role(batch_dir) or self._classify_bracket_pair_role(exr_path)
-            if role not in ("normal", "sun"):
+            key = self._build_auto_pair_key(exr_path)
+            if self._is_chart_footage_path(batch_dir) or self._is_chart_footage_path(exr_path):
                 ignored_non_bracket += 1
                 continue
-            key = self._build_auto_pair_key(exr_path)
+            if role not in ("normal", "sun"):
+                prev = single_panoramas.get(key)
+                if (not prev) or exr_path.stat().st_mtime >= prev.stat().st_mtime:
+                    single_panoramas[key] = exr_path
+                continue
+            if role == "normal":
+                prev = single_panoramas.get(key)
+                if (not prev) or exr_path.stat().st_mtime >= prev.stat().st_mtime:
+                    single_panoramas[key] = exr_path
             slot = pairs.setdefault(key, {"normal": None, "sun": None})
             prev = slot.get(role)
             if (not prev) or exr_path.stat().st_mtime >= prev.stat().st_mtime:
                 slot[role] = exr_path
 
-        if not pairs:
+        if not pairs and not single_panoramas:
             report_path = None
             fallback_bucket = derive_sequence_bucket_from_path(exr_candidates[0]) if exr_candidates else None
             dev_report_dir = self._dev_report_dir_for_paths(exr_candidates[0] if exr_candidates else None)
@@ -1815,7 +1968,7 @@ class WorkerThread(QThread):
                 report_entries,
                 fallback_dir=derive_hdri_root_dir() or self.dng_dir,
             )
-            return False, "Step 4(auto) failed: _bracket / _bracket_sun の Step3 EXR ペアが見つかりません。", report_path
+            return False, "Step 4(auto) failed: final export 対象の Step3 画像が見つかりません。", report_path
 
         if ignored_non_bracket > 0:
             self.progress_update.emit(
@@ -1828,9 +1981,9 @@ class WorkerThread(QThread):
         failed_count = 0
         report_dir = None
 
-        for key in sorted(set(pairs.keys()) | set(chart_status_by_key.keys())):
+        for key in sorted(set(pairs.keys()) | set(single_panoramas.keys()) | set(chart_status_by_key.keys())):
             pair_slot = pairs.get(key, {})
-            normal_exr = pair_slot.get("normal")
+            normal_exr = pair_slot.get("normal") or single_panoramas.get(key)
             sun_exr = pair_slot.get("sun")
             sequence_bucket = (
                 derive_sequence_bucket_from_path(normal_exr)
@@ -1839,7 +1992,7 @@ class WorkerThread(QThread):
             )
             tree_text = self._format_report_tree_from_key(key)
             chart_stitch, chart_detail = self._format_chart_report_status(chart_status_by_key.get(key))
-            if not normal_exr or not sun_exr:
+            if not normal_exr:
                 skipped_count += 1
                 dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr, key)
                 report_entries.append({
@@ -1851,7 +2004,7 @@ class WorkerThread(QThread):
                     "chart_stitch": chart_stitch,
                     "chart_detail": chart_detail,
                     "final_status": "SKIPPED",
-                    "detail": "normal/sun のペアが同時に存在しないため未実行" + (f" | chart: {chart_detail}" if chart_detail else ""),
+                    "detail": "normal panorama が見つからないため未実行" + (f" | chart: {chart_detail}" if chart_detail else ""),
                     "output_dir": "",
                     "report_dir": dev_report_dir,
                 })
@@ -1864,14 +2017,25 @@ class WorkerThread(QThread):
             output_dir.mkdir(parents=True, exist_ok=True)
             report_dir = report_dir or output_dir
 
-            self.progress_update.emit(f"  auto pair: {key}")
-            ok, detail = self._run_final_hdri_composite(
-                nuke_exe,
-                normal_exr,
-                sun_exr,
-                self.final_template_path,
-                output_dir,
-            )
+            if sun_exr:
+                if not nuke_exe:
+                    ok, detail = False, "Nuke 実行ファイルが見つかりません"
+                elif not self.config.final_hdri_nuke_script.is_file():
+                    ok, detail = False, f"script not found: {self.config.final_hdri_nuke_script}"
+                elif not self.final_template_path or not self.final_template_path.is_file():
+                    ok, detail = False, f"template not found: {self.final_template_path}"
+                else:
+                    self.progress_update.emit(f"  auto pair: {key}")
+                    ok, detail = self._run_final_hdri_composite(
+                        nuke_exe,
+                        normal_exr,
+                        sun_exr,
+                        self.final_template_path,
+                        output_dir,
+                    )
+            else:
+                self.progress_update.emit(f"  auto normal-only export: {key}")
+                ok, detail, output_dir = self._run_final_panorama_export(normal_exr, output_dir)
             if ok:
                 composed_count += 1
                 dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr)
@@ -1884,7 +2048,7 @@ class WorkerThread(QThread):
                     "chart_stitch": chart_stitch,
                     "chart_detail": chart_detail,
                     "final_status": "COMPOSED",
-                    "detail": "",
+                    "detail": "" if sun_exr else "normal-only panorama export",
                     "output_dir": self._compact_report_path(output_dir),
                     "report_dir": dev_report_dir,
                 })
@@ -1937,22 +2101,8 @@ class WorkerThread(QThread):
             time.sleep(0.1)
 
             if self.run_step4 and (not self.auto_step4_chj2):
-                nuke_exe = self._resolve_stitch_nuke_exe()
-                if not nuke_exe:
-                    self.safe_emit(self.finished, False, "Step 4 failed: Nuke 実行ファイルが見つかりません。")
-                    return
-                self.safe_emit(self.progress_update, f"  Step4 Nuke executable: {nuke_exe}")
-                if not self.config.final_hdri_nuke_script.is_file():
-                    self.safe_emit(self.finished, False, f"Step 4 failed: script not found: {self.config.final_hdri_nuke_script}")
-                    return
-                if not self.final_template_path or not self.final_template_path.is_file():
-                    self.safe_emit(self.finished, False, f"Step 4 failed: template not found: {self.final_template_path}")
-                    return
                 if not self.final_normal_exr or not self.final_normal_exr.is_file():
                     self.safe_emit(self.finished, False, f"Step 4 failed: normal EXR not found: {self.final_normal_exr}")
-                    return
-                if not self.final_sun_exr or not self.final_sun_exr.is_file():
-                    self.safe_emit(self.finished, False, f"Step 4 failed: sun EXR not found: {self.final_sun_exr}")
                     return
                 output_dir = self.final_output_dir
                 if not output_dir:
@@ -1967,14 +2117,29 @@ class WorkerThread(QThread):
                         else:
                             output_dir = normal_parent / "step4_nuke_finalize"
                 output_dir.mkdir(parents=True, exist_ok=True)
-                self.safe_emit(self.progress_update, "\nStep 4: Final HDRI Composite 開始")
-                ok, detail = self._run_final_hdri_composite(
-                    nuke_exe,
-                    self.final_normal_exr,
-                    self.final_sun_exr,
-                    self.final_template_path,
-                    output_dir,
-                )
+                if self.final_sun_exr and self.final_sun_exr.is_file():
+                    nuke_exe = self._resolve_stitch_nuke_exe()
+                    if not nuke_exe:
+                        self.safe_emit(self.finished, False, "Step 4 failed: Nuke 実行ファイルが見つかりません。")
+                        return
+                    self.safe_emit(self.progress_update, f"  Step4 Nuke executable: {nuke_exe}")
+                    if not self.config.final_hdri_nuke_script.is_file():
+                        self.safe_emit(self.finished, False, f"Step 4 failed: script not found: {self.config.final_hdri_nuke_script}")
+                        return
+                    if not self.final_template_path or not self.final_template_path.is_file():
+                        self.safe_emit(self.finished, False, f"Step 4 failed: template not found: {self.final_template_path}")
+                        return
+                    self.safe_emit(self.progress_update, "\nStep 4: Final HDRI Composite 開始")
+                    ok, detail = self._run_final_hdri_composite(
+                        nuke_exe,
+                        self.final_normal_exr,
+                        self.final_sun_exr,
+                        self.final_template_path,
+                        output_dir,
+                    )
+                else:
+                    self.safe_emit(self.progress_update, "\nStep 4: Final Panorama Export 開始（sunなし）")
+                    ok, detail, output_dir = self._run_final_panorama_export(self.final_normal_exr, output_dir)
                 if not ok:
                     self.safe_emit(self.finished, False, f"Step 4 failed: {detail}")
                     return
@@ -2941,6 +3106,17 @@ class WorkerThread(QThread):
                 stitch_output_label = "Nuke Merge (THETA Z1 / Rec2020 TIFF)"
 
             auto_report_path = None
+            panorama_export_dirs = []
+            panorama_export_msg = ""
+            if self.run_step3 and self.stitch_engine == "ptgui" and not self.run_step4:
+                step3_dirs_for_export = sorted(current_step3_export_dirs, key=lambda p: str(p))
+                ok_export, panorama_export_msg, panorama_export_dirs = self._export_step3_panoramas_to_final_sets(
+                    step3_dirs=step3_dirs_for_export,
+                )
+                if not ok_export:
+                    self.finished.emit(False, f"Step 3 final-set export failed:\n{panorama_export_msg}")
+                    return
+
             if self.run_step4 and self.auto_step4_chj2:
                 step3_dirs_for_auto = sorted(current_step3_export_dirs, key=lambda p: str(p))
                 ok_auto, auto_msg, auto_report_path = self._run_auto_chj2_final_composite(
@@ -2995,6 +3171,13 @@ class WorkerThread(QThread):
                     output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
+            if panorama_export_dirs:
+                output_lines.append(
+                    "  - Step3 panorama final sets: "
+                    + ", ".join(str(p) for p in sorted({Path(p) for p in panorama_export_dirs}, key=lambda p: str(p)))
+                )
+            elif panorama_export_msg and self.run_step3 and self.stitch_engine == "ptgui" and not self.run_step4:
+                output_lines.append(f"  - Step3 panorama final sets: {panorama_export_msg}")
             if auto_report_path:
                 output_lines.append(f"  - Auto composite report: {auto_report_path}")
             if step1_cleanup_count:
@@ -4335,26 +4518,30 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        if run_step4 and (not auto_step4_chj2) and (not self.final_sun_exr_input.text().strip()):
+        had_manual_final_sun = bool(self.final_sun_exr_input.text().strip())
+        if run_step4 and (not auto_step4_chj2) and not had_manual_final_sun:
             self._auto_fill_final_sun_exr_from_normal()
         final_template_path = self.final_template_input.text().strip() or None
         final_normal_exr = self.final_normal_exr_input.text().strip() or None
         final_sun_exr = self.final_sun_exr_input.text().strip() or None
+        if final_sun_exr and not Path(final_sun_exr).is_file() and not had_manual_final_sun:
+            final_sun_exr = None
         final_output_dir = self.final_output_dir_input.text().strip() or None
         if run_step4:
-            if not self.config.final_hdri_nuke_script.is_file():
-                QMessageBox.warning(self, "Final comp script未検出", f"script が見つかりません:\n{self.config.final_hdri_nuke_script}")
-                return
-            if not final_template_path or not Path(final_template_path).is_file():
-                QMessageBox.warning(self, "テンプレート未検出", f"Nukeテンプレートが見つかりません:\n{final_template_path}")
-                return
             if not auto_step4_chj2:
                 if not final_normal_exr or not Path(final_normal_exr).is_file():
                     QMessageBox.warning(self, "通常EXR未検出", f"通常 panorama EXR が見つかりません:\n{final_normal_exr}")
                     return
-                if not final_sun_exr or not Path(final_sun_exr).is_file():
-                    QMessageBox.warning(self, "Sun EXR未検出", f"sun panorama EXR が見つかりません:\n{final_sun_exr}")
-                    return
+                if final_sun_exr:
+                    if not Path(final_sun_exr).is_file():
+                        QMessageBox.warning(self, "Sun EXR未検出", f"sun panorama EXR が見つかりません:\n{final_sun_exr}")
+                        return
+                    if not self.config.final_hdri_nuke_script.is_file():
+                        QMessageBox.warning(self, "Final comp script未検出", f"script が見つかりません:\n{self.config.final_hdri_nuke_script}")
+                        return
+                    if not final_template_path or not Path(final_template_path).is_file():
+                        QMessageBox.warning(self, "テンプレート未検出", f"Nukeテンプレートが見つかりません:\n{final_template_path}")
+                        return
 
         # Validate required external tools (fatal)
         def _tool_missing_message(tool_value, tool_name):
@@ -4374,6 +4561,17 @@ class MainWindow(QMainWindow):
             and apply_ocio
             and idt_output_format == "exr"
             and ocio_output_space in {"acescg", "aces - acescg", "lin_ap1", "scene_linear"}
+        ) or (
+            run_step3
+            and stitch_engine == "ptgui"
+            and not run_step4
+        ) or (
+            run_step4
+            and auto_step4_chj2
+        ) or (
+            run_step4
+            and (not auto_step4_chj2)
+            and not final_sun_exr
         )
         missing_tools = []
 
@@ -4392,7 +4590,7 @@ class MainWindow(QMainWindow):
             if oiiotool_error:
                 missing_tools.append(
                     oiiotool_error
-                    + "\nACEScg EXR の chromaticities 付与に必要です。"
+                    + "\nEXR chromaticities 付与および master/4k/2k/1k final-set export に必要です。"
                 )
 
         if auto_step4_chj2:
@@ -4408,7 +4606,7 @@ class MainWindow(QMainWindow):
         if missing_tools:
             message = (
                 "\n\n".join(missing_tools)
-                + "\n\n必要な画像メタデータを維持できないため処理を中止します。"
+                + "\n\n必要な外部ツールが不足しているため処理を中止します。"
             )
             QMessageBox.warning(self, "必須ツール未検出", message)
             return
