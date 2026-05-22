@@ -1688,6 +1688,14 @@ class WorkerThread(QThread):
         preferred = None
         fallback = None
         for raw_path in paths:
+            scoped_stem = self._final_stem_from_image_path(raw_path)
+            if scoped_stem:
+                if self._footage_part_kind(scoped_stem) == "chart":
+                    preferred = scoped_stem
+                    break
+                if fallback is None:
+                    fallback = scoped_stem
+
             path_obj = Path(raw_path)
             candidates = [path_obj.stem]
             for parent in path_obj.parents:
