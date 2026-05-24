@@ -2363,6 +2363,8 @@ class WorkerThread(QThread):
                     "ILCE-7RM5": "Sony ILCE-7RM5",
                     "RICOH THETA Z1": "RICOH THETA Z1",
                 }
+                acescg_exr_tag_count = 0
+                acescg_tiff_tag_count = 0
 
                 for i, (raw_path, tiff_path, export_dir) in enumerate(raw_items, 1):
                     self._check_abort()
@@ -2448,22 +2450,25 @@ class WorkerThread(QThread):
                         if self._is_acescg_idt_output():
                             suffix = acescg_output.suffix.lower()
                             if suffix == ".exr":
-                                self.progress_update.emit(
-                                    f"  ACEScg chromaticities 付与: {acescg_output.name}"
-                                )
                                 if not tag_exr_acescg_chromaticities(acescg_output):
                                     self.finished.emit(False, f"Step 2 failed: ACEScg chromaticities を付与できませんでした ({acescg_output.name})")
                                     return
+                                acescg_exr_tag_count += 1
                             elif suffix in {".tif", ".tiff"}:
-                                self.progress_update.emit(
-                                    f"  ACEScg ICC profile 付与: {acescg_output.name}"
-                                )
                                 if not tag_tiff_acescg_icc(self.config, acescg_output):
                                     self.finished.emit(False, f"Step 2 failed: ACEScg ICC profile を付与できませんでした ({acescg_output.name})")
                                     return
+                                acescg_tiff_tag_count += 1
                         step2_outputs_by_source[Path(source_path)] = acescg_output
 
                     self.progress_update.emit(f"✓ Completed: {source_path.name}")
+                if acescg_exr_tag_count or acescg_tiff_tag_count:
+                    summary_parts = []
+                    if acescg_exr_tag_count:
+                        summary_parts.append(f"EXR chromaticities {acescg_exr_tag_count} files")
+                    if acescg_tiff_tag_count:
+                        summary_parts.append(f"TIFF ICC {acescg_tiff_tag_count} files")
+                    self.progress_update.emit(f"  ACEScg metadata 付与: {', '.join(summary_parts)}")
             elif self.run_step2:
                 self._emit_log_divider("Step 2/3: メタデータ反映")
                 for i, (raw_path, tiff_path, _export_dir) in enumerate(raw_items, 1):
@@ -3240,6 +3245,9 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._dir_queue = []
         self._queued_input_dirs = None
+        self._is_queue_continuation = False
+        self._batch_results = []
+        self._current_processing_dir = None
         self._worker_base_args = None
         self._worker_kwargs = None
         self.log_handler = None
@@ -4363,6 +4371,10 @@ class MainWindow(QMainWindow):
         apply_ocio = run_step2
         ocio_config_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
         queued_input_dirs = getattr(self, "_queued_input_dirs", None)
+        is_queue_continuation = bool(getattr(self, "_is_queue_continuation", False))
+        self._is_queue_continuation = False
+        if not is_queue_continuation:
+            self._batch_results = []
         if queued_input_dirs:
             all_input_dirs = [str(d).strip() for d in queued_input_dirs if str(d).strip()]
             self._queued_input_dirs = None
@@ -4623,7 +4635,8 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # Indeterminate progress
-        self.log_text.clear()
+        if not is_queue_continuation:
+            self.log_text.clear()
         step_labels = []
         if run_step1:
             step_labels.append("Step1 現像")
@@ -4722,6 +4735,7 @@ class MainWindow(QMainWindow):
         )
         self._worker_base_args = (self.config, workflow, color_suffix)
         self._worker_kwargs = worker_kwargs
+        self._current_processing_dir = process_input_dir
         self.worker = WorkerThread(self.config, process_input_dir, workflow, color_suffix, **worker_kwargs)
         self.worker.progress_update.connect(self.update_progress)
         self.worker.warning_popup.connect(self.on_worker_warning_popup)
@@ -4762,6 +4776,17 @@ class MainWindow(QMainWindow):
         else:
             self.log_text.append(f"\n✗ エラー: HDRI作成に失敗しました。\n{message}")
 
+        current_dir = str(getattr(self, "_current_processing_dir", "") or self.dir_input.text() or "").strip()
+        result = {
+            "input_dir": current_dir,
+            "success": bool(success),
+            "message": str(message or "").strip(),
+        }
+        self._batch_results.append(result)
+        status_label = "SUCCESS" if success else "FAILED"
+        first_line = result["message"].splitlines()[0] if result["message"] else ""
+        logging.info(f"HDRI input result: {status_label} - {current_dir} - {first_line}")
+
         # Clean up worker thread AFTER UI updates to avoid Qt conflicts
         if PYSIDE_VERSION == 6:
             from PySide6.QtCore import QTimer
@@ -4769,7 +4794,8 @@ class MainWindow(QMainWindow):
             from PySide2.QtCore import QTimer
 
         pending = list(getattr(self, "_dir_queue", []))
-        if success and pending:
+        cancelled = (not success) and ("キャンセル" in str(message or "").lower() or "cancel" in str(message or "").lower())
+        if pending and not cancelled:
             next_dir = pending.pop(0)
 
             def start_next():
@@ -4779,12 +4805,31 @@ class MainWindow(QMainWindow):
                 
                 self._dir_queue = pending
                 self._queued_input_dirs = [next_dir] + list(pending)
+                self._is_queue_continuation = True
                 self.dir_input.setText(next_dir)
                 self.log_text.append(f"\n--- 次のフォルダを処理します: {next_dir} ---\n")
                 self.start_processing()
 
             QTimer.singleShot(100, start_next)
             return
+
+        if self._batch_results:
+            total = len(self._batch_results)
+            failed = [item for item in self._batch_results if not item.get("success")]
+            succeeded = total - len(failed)
+            self.log_text.append(
+                f"\n=== Batch summary: {succeeded}/{total} succeeded, {len(failed)} failed ==="
+            )
+            logging.info(f"HDRI batch summary: {succeeded}/{total} succeeded, {len(failed)} failed")
+            for idx, item in enumerate(self._batch_results, 1):
+                mark = "OK" if item.get("success") else "FAILED"
+                self.log_text.append(f"  {idx}. [{mark}] {item.get('input_dir') or '(unknown input)'}")
+                logging.info(f"HDRI batch item {idx}: {mark} - {item.get('input_dir') or '(unknown input)'}")
+                if not item.get("success"):
+                    detail = str(item.get("message") or "").splitlines()
+                    if detail:
+                        self.log_text.append(f"     {detail[0]}")
+                        logging.info(f"HDRI batch item {idx} detail: {detail[0]}")
 
         self.progress_bar.setVisible(False)
         self.start_btn.setEnabled(True)

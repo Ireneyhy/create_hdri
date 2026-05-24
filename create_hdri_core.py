@@ -39,7 +39,7 @@ def _get_k_tools_root():
 def setup_logging():
     """Configures logging to file and console."""
     LOG_DIR.mkdir(exist_ok=True)
-    log_file = LOG_DIR / "create_hdri.log"
+    log_file = LOG_DIR / f"create_hdri_{time.strftime('%Y%m%d')}.log"
 
     logging.basicConfig(
         level=logging.INFO,
@@ -997,7 +997,7 @@ def tag_exr_acescg_chromaticities(target_exr):
         )
         if result.stderr:
             logging.debug(result.stderr.strip())
-        logging.info(f"Assigned ACEScg chromaticities to EXR: {target_path.name}")
+        logging.debug(f"Assigned ACEScg chromaticities to EXR: {target_path.name}")
         return True
     except subprocess.CalledProcessError as e:
         logging.warning(f"Failed to assign ACEScg chromaticities: {target_path} (exit={e.returncode})")
