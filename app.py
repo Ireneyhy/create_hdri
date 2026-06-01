@@ -403,6 +403,32 @@ class WorkerThread(QThread):
         return re.sub(r"_chart(\d*)$", r"_bracket\1", text, flags=re.IGNORECASE)
 
     @staticmethod
+    def _strip_pair_key_bracket_digits(pair_key):
+        """Drop trailing digits on each `_bracket` token in a pair key so
+        `KAWANO_Lab_bracket01` collapses onto a bare `KAWANO_Lab_bracket`.
+
+        Lets numbered charts (`_chart01`, `_chart02`) pair with a single
+        un-numbered `_bracket` without duplicating the bracket footage.
+        """
+        return re.sub(r"(_bracket)\d+(?=/|$)", r"\1", str(pair_key or ""), flags=re.IGNORECASE)
+
+    @classmethod
+    def _chart_tag_from_path(cls, path_value):
+        """Return the chart-folder index token (`chart`, `chart01`, `chart02`, ...).
+
+        Used to name each chart stitch after the chart it came from so multiple
+        charts of one shot stay distinct instead of colliding on a bare `_chart`
+        name (which would only differ by the `_NNN` overwrite counter).
+        """
+        for part in cls._parts_after_hdr(path_value):
+            text = str(part).strip()
+            if cls._footage_part_kind(text) == "chart":
+                match = re.search(r"(chart\d*)$", text, flags=re.IGNORECASE)
+                if match:
+                    return match.group(1).lower()
+        return "chart"
+
+    @staticmethod
     def _normal_bracket_part_as_sun(part_text):
         text = str(part_text)
         return re.sub(r"_bracket(\d*)$", r"_bracket_sun\1", text, flags=re.IGNORECASE)
@@ -642,8 +668,8 @@ class WorkerThread(QThread):
             "- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。",
             "- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。",
             "- `NO _chart`: 対象ショットに `_chart` 素材が無く、chart stitch 対象ではない状態です。",
-            "- `SKIPPED` (`Chart Stitch`): `_chart` 素材はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。",
-            "- `FAILED` (`Chart Stitch`): `_bracket` 対応なし・フレーム数不足・PTGuiプロジェクト未生成など、chart stitch の準備段階で失敗した状態です。",
+            "- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、フレーム数が 9+36 でない、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。",
+            "- `FAILED` (`Chart Stitch`): スティッチ処理そのものが失敗した状態です（`_bracket` の PTGui プロジェクト未生成・PTGui 実行エラー・出力配置の失敗など）。",
             "",
             "## Assets",
             "",
@@ -749,8 +775,8 @@ class WorkerThread(QThread):
         lines.append("- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。")
         lines.append("- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。")
         lines.append("- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。")
-        lines.append("- `SKIPPED` (`Chart Stitch`): `_chart` はあったが、映像の特徴が乏しく角度検出できなかった状態です（cv2 未インストール含む）。")
-        lines.append("- `FAILED` (`Chart Stitch`): `_bracket` 対応なし・フレーム数不足・PTGuiプロジェクト未生成など、chart stitch の準備段階で失敗した状態です。")
+        lines.append("- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、フレーム数が 9+36 でない、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。")
+        lines.append("- `FAILED` (`Chart Stitch`): スティッチ処理そのものが失敗した状態です（`_bracket` の PTGui プロジェクト未生成・PTGui 実行エラー・出力配置の失敗など）。")
         lines.append("")
 
         lines.append("## Failures and Warnings")
@@ -979,29 +1005,74 @@ class WorkerThread(QThread):
             return chart_jobs, unresolved, skipped_charts
 
         bracket_dirs_by_key = {}
+        main_bracket_dirs_by_key = {}
         for export_dir in sorted((Path(p) for p in ptgui_inputs.keys()), key=lambda p: str(p)):
             if self._is_chart_footage_path(export_dir):
                 continue
             if self._is_sun_footage_path(export_dir):
                 continue
             bracket_key = self._build_chart_pair_key(export_dir)
-            if bracket_key:
-                bracket_dirs_by_key[bracket_key] = export_dir
+            if not bracket_key:
+                continue
+            bracket_dirs_by_key[bracket_key] = export_dir
+            # A "Main" bracket carries no numeric suffix on its _bracket token; it is
+            # the only valid fallback target for an unmatched versioned chart.
+            if self._strip_pair_key_bracket_digits(bracket_key) == bracket_key:
+                main_bracket_dirs_by_key.setdefault(bracket_key, export_dir)
+
+        def _resolve_bracket_dir(chart_dir):
+            """Return (bracket_export_dir, chart_key); bracket_export_dir is None if unassignable.
+
+            Pairing is directional:
+              * EXACT    - chart<NN> -> bracket<NN> (and Main chart -> Main bracket).
+              * FALLBACK - a *versioned* chart with no same-number bracket may use the
+                Main bracket. A Main chart never borrows a versioned bracket.
+            """
+            chart_key = self._build_chart_pair_key(chart_dir, chart_as_bracket=True)
+            exact = bracket_dirs_by_key.get(chart_key)
+            if exact:
+                return exact, chart_key
+            base_key = self._strip_pair_key_bracket_digits(chart_key)
+            if base_key != chart_key:  # versioned chart -> Main bracket only
+                main = main_bracket_dirs_by_key.get(base_key)
+                if main:
+                    return main, chart_key
+            return None, chart_key
+
+        def _drop_chart(chart_dir):
+            ptgui_inputs.pop(chart_dir, None)
+            ptgui_image_metadata.pop(chart_dir, None)
+            ptgui_camera_models.pop(chart_dir, None)
+            ptgui_input_sources.pop(chart_dir, None)
+            step3_export_is_sun.pop(chart_dir, None)
+
+        # Assignability gate (all-or-nothing): every chart in the shot must have a
+        # bracket home. If any chart is unassignable, the whole shot's chart stitch is
+        # SKIPPED for manual review - we never guess which chart belongs where.
+        chart_assignments = {}
+        unassignable_charts = []
+        for chart_export_dir in chart_export_dirs:
+            bracket_export_dir, chart_key = _resolve_bracket_dir(chart_export_dir)
+            chart_assignments[chart_export_dir] = (bracket_export_dir, chart_key)
+            if bracket_export_dir is None:
+                unassignable_charts.append(chart_export_dir)
+
+        if unassignable_charts:
+            unmatched = ", ".join(sorted(d.parent.name for d in unassignable_charts))
+            detail = (
+                "chart stitch skipped for this shot - no bracket match for "
+                f"{unmatched}. Needs manual review (provide a Main bracket, or make "
+                "chart/bracket numbers correspond)."
+            )
+            self._emit_progress_log(f"  CHJ2 chart stitch skipped (all-or-nothing): {detail}")
+            unresolved.append(detail)
+            for chart_export_dir in chart_export_dirs:
+                _drop_chart(chart_export_dir)
+                skipped_charts.append((chart_export_dir, detail, "SKIPPED"))
+            return chart_jobs, unresolved, skipped_charts
 
         for chart_export_dir in chart_export_dirs:
-            chart_key = self._build_chart_pair_key(chart_export_dir, chart_as_bracket=True)
-            bracket_export_dir = bracket_dirs_by_key.get(chart_key)
-            if not bracket_export_dir:
-                detail = f"bracket counterpart not found for {chart_export_dir}"
-                self._emit_progress_log(f"  CHJ2 chart stitch skipped: {detail}")
-                unresolved.append(detail)
-                ptgui_inputs.pop(chart_export_dir, None)
-                ptgui_image_metadata.pop(chart_export_dir, None)
-                ptgui_camera_models.pop(chart_export_dir, None)
-                ptgui_input_sources.pop(chart_export_dir, None)
-                step3_export_is_sun.pop(chart_export_dir, None)
-                skipped_charts.append((chart_export_dir, detail, "FAILED"))
-                continue
+            bracket_export_dir, chart_key = chart_assignments[chart_export_dir]
 
             chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
             bracket_inputs = sorted({Path(p) for p in ptgui_inputs.get(bracket_export_dir, [])}, key=lambda p: p.name)
@@ -1012,12 +1083,8 @@ class WorkerThread(QThread):
                 )
                 self._emit_progress_log(f"  CHJ2 chart stitch skipped: {detail}")
                 unresolved.append(detail)
-                ptgui_inputs.pop(chart_export_dir, None)
-                ptgui_image_metadata.pop(chart_export_dir, None)
-                ptgui_camera_models.pop(chart_export_dir, None)
-                ptgui_input_sources.pop(chart_export_dir, None)
-                step3_export_is_sun.pop(chart_export_dir, None)
-                skipped_charts.append((chart_export_dir, detail, "FAILED"))
+                _drop_chart(chart_export_dir)
+                skipped_charts.append((chart_export_dir, detail, "SKIPPED"))
                 continue
 
             angle_index, detail = self._detect_chart_replacement_angle(
@@ -1030,11 +1097,7 @@ class WorkerThread(QThread):
                 failure_detail = f"angle detection failed for {chart_export_dir} ({detail})"
                 self._emit_progress_log(f"  CHJ2 chart stitch skipped: {failure_detail}")
                 unresolved.append(failure_detail)
-                ptgui_inputs.pop(chart_export_dir, None)
-                ptgui_image_metadata.pop(chart_export_dir, None)
-                ptgui_camera_models.pop(chart_export_dir, None)
-                ptgui_input_sources.pop(chart_export_dir, None)
-                step3_export_is_sun.pop(chart_export_dir, None)
+                _drop_chart(chart_export_dir)
                 skipped_charts.append((chart_export_dir, failure_detail, "SKIPPED"))
                 continue
 
@@ -1772,6 +1835,12 @@ class WorkerThread(QThread):
         target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         stem = self._derive_chart_output_stem_from_paths([source_exr, *inputs_sorted])
+        # Tag the output with the originating chart index (chart01/chart02/...) so
+        # multiple charts of the same shot produce distinct names instead of
+        # `_chart.exr` / `_chart_001.exr`, which read like reruns of one stitch.
+        chart_tag = self._chart_tag_from_path(export_dir)
+        if chart_tag and chart_tag != "chart" and stem.lower().endswith("_chart"):
+            stem = f"{stem[:-len('_chart')]}_{chart_tag}"
         target_exr = self._next_available_output_path(target_dir / f"{stem}.exr")
         try:
             shutil.move(str(source_exr), str(target_exr))
@@ -2980,9 +3049,9 @@ class WorkerThread(QThread):
                         if not bracket_project_path.is_file():
                             detail = f"normal _bracket PTGui project not found: {bracket_project_path}"
                             self.progress_update.emit(f"  CHJ2 chart stitch skipped: {detail}")
-                            skipped_chart_dirs.append((chart_export_dir, detail, "FAILED"))
+                            skipped_chart_dirs.append((chart_export_dir, detail, "SKIPPED"))
                             if chart_key:
-                                chart_status_by_key[chart_key] = {"status": "FAILED", "detail": detail}
+                                chart_status_by_key[chart_key] = {"status": "SKIPPED", "detail": detail}
                             continue
 
                         chart_mask_path = self._resolve_chart_mask_for_template(default_chart_mask_template)
