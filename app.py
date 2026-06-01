@@ -223,7 +223,8 @@ class WorkerThread(QThread):
         run_step4=False,
         auto_step4_chj2=False,
         chj2_mode=False,
-        delete_step1_after_step2=False,
+        cache_mode=True,
+        delete_cache_after=False,
         *,
         final_normal_exr=None,
         final_sun_exr=None,
@@ -262,7 +263,8 @@ class WorkerThread(QThread):
         self.auto_step4_chj2 = bool(auto_step4_chj2)
         self.chj2_mode = bool(chj2_mode)
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
-        self.delete_step1_after_step2 = bool(delete_step1_after_step2)
+        self.cache_mode = bool(cache_mode)
+        self.delete_cache_after = bool(delete_cache_after)
         self.final_normal_exr = Path(final_normal_exr) if final_normal_exr else None
         self.final_sun_exr = Path(final_sun_exr) if final_sun_exr else None
         self.final_template_path = Path(final_template_path) if final_template_path else None
@@ -1780,6 +1782,29 @@ class WorkerThread(QThread):
                 return parent
         return path
 
+    def _delete_caches(self, source_dirs):
+        """Delete the Step1 + Step2 cache folders for the given source dirs.
+
+        Returns the number of cache folders removed.
+        """
+        removed = 0
+        seen = set()
+        for source_dir in source_dirs:
+            for name in (STEP1_CACHE_DIRNAME, STEP2_CACHE_DIRNAME):
+                cache_dir = Path(source_dir) / name
+                if cache_dir in seen:
+                    continue
+                seen.add(cache_dir)
+                if not cache_dir.is_dir():
+                    continue
+                try:
+                    shutil.rmtree(cache_dir)
+                    removed += 1
+                    self.progress_update.emit(f"  キャッシュ削除: {cache_dir}")
+                except Exception as e:
+                    self.progress_update.emit(f"  キャッシュ削除失敗: {cache_dir} ({e})")
+        return removed
+
     def _delete_step1_outputs(self, raw_items):
         deleted_files = []
         seen = set()
@@ -2399,7 +2424,14 @@ class WorkerThread(QThread):
                         camera_model = self._detect_camera_model(raw_path)
                         is_theta_z1 = self._normalize_camera_model(camera_model) in {"RICOH THETA Z1", "THETA Z1"}
                         libraw_color_suffix = "rec2020" if is_theta_z1 else self.color_suffix
-                        cached_tiff = self._cached_step1_tiff(raw_path, libraw_color_suffix)
+                        step1_out_dir = (
+                            self._get_step1_cache_dir(raw_path) if self.cache_mode
+                            else self._get_step1_export_dir(export_dir)
+                        )
+                        cached_tiff = (
+                            self._cached_step1_tiff(raw_path, libraw_color_suffix)
+                            if self.cache_mode else None
+                        )
                         if cached_tiff is not None:
                             final_tiff = cached_tiff
                             self.progress_update.emit(
@@ -2414,7 +2446,7 @@ class WorkerThread(QThread):
                             final_tiff = process_with_libraw(
                                 self.config,
                                 raw_path,
-                                self._get_step1_cache_dir(raw_path),
+                                step1_out_dir,
                                 libraw_color_suffix,
                                 idt_mode=self.idt_mode,
                                 camera_model=camera_model,
@@ -2547,15 +2579,26 @@ class WorkerThread(QThread):
                             output_bit_depth = "32"
                         output_label = self._idt_output_label_for(output_format, output_bit_depth)
 
-                        # Step2 cache: output lives beside the RAW in create_hdri_step2_cache,
-                        # keyed by format + bit depth via the filename. Reuse it when both match
-                        # and the Step1 TIFF source is not newer; otherwise (re)derive via Nuke.
-                        cache_dir = self._get_step2_cache_dir(source_path)
-                        acescg_output = cache_dir / self._idt_output_basename(
+                        # Step2 output. Cache mode on: derive once into the reusable
+                        # create_hdri_step2_cache (keyed by format+bit-depth via filename) and
+                        # reuse on match. Off: derive into the per-run step2 export dir.
+                        if self.cache_mode:
+                            out_dir = self._get_step2_cache_dir(source_path)
+                            cached_acescg = self._cached_step2_output(
+                                source_path, tiff_path, output_format, output_bit_depth
+                            )
+                        else:
+                            export_root = self._normalize_export_root(export_dir)
+                            step2_key = (export_root, output_format)
+                            out_dir = step2_run_export_dirs.get(step2_key)
+                            if out_dir is None:
+                                out_dir = self._prepare_step2_export_dir(
+                                    export_root, idt_tool, output_format=output_format
+                                )
+                                step2_run_export_dirs[step2_key] = out_dir
+                            cached_acescg = None
+                        acescg_output = out_dir / self._idt_output_basename(
                             source_path.stem, output_format, output_bit_depth
-                        )
-                        cached_acescg = self._cached_step2_output(
-                            source_path, tiff_path, output_format, output_bit_depth
                         )
                         if cached_acescg is not None:
                             self.progress_update.emit(
@@ -2565,7 +2608,7 @@ class WorkerThread(QThread):
                             self.progress_update.emit(f"✓ Completed: {source_path.name}")
                             continue
 
-                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        out_dir.mkdir(parents=True, exist_ok=True)
                         self.progress_update.emit(
                             f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({output_label})"
                         )
@@ -2647,17 +2690,8 @@ class WorkerThread(QThread):
                     run_exiftool(self.config, raw_path, tiff_path)
                     self.progress_update.emit(f"✓ Completed: {raw_path.name}")
 
-            step1_cleanup_count = 0
-            if self.run_step2 and self.delete_step1_after_step2:
-                if self.run_step3 and self.stitch_engine == "nuke_merge":
-                    self.progress_update.emit(
-                        "Step1削除はスキップ: Nuke Merge は Step1 の *_rec2020 TIFF を使用します。"
-                    )
-                else:
-                    self._emit_log_divider("Step 2後処理: Step1 TIFF を削除", "-")
-                    deleted_files = self._delete_step1_outputs(raw_items)
-                    step1_cleanup_count = len(deleted_files)
-                    self.progress_update.emit(f"  削除件数: {step1_cleanup_count}")
+            # Cache deletion happens at the very end of the run (see "after done" below).
+            cache_cleanup_count = 0
 
             stitch_output_label = None
             skipped_chart_dirs = []
@@ -3296,6 +3330,13 @@ class WorkerThread(QThread):
                     self.finished.emit(False, f"{auto_msg}{report_suffix}")
                     return
 
+            # After done: optionally delete the Step1 + Step2 caches for the processed
+            # source folders (the run completed, so the intermediates are no longer needed).
+            if self.delete_cache_after:
+                source_dirs = {Path(d) for d in processed_dirs.keys()}
+                source_dirs |= {Path(raw).parent for raw, _t, _e in raw_items}
+                cache_cleanup_count = self._delete_caches(source_dirs)
+
             _raw_export_paths = set()
             for p in processed_dirs.values():
                 out_path = Path(p)
@@ -3348,8 +3389,8 @@ class WorkerThread(QThread):
                 output_lines.append(f"  - Step3 panorama final sets: {panorama_export_msg}")
             if auto_report_path:
                 output_lines.append(f"  - Auto composite report: {auto_report_path}")
-            if step1_cleanup_count:
-                output_lines.append(f"  - Step1 TIFF cleanup ({step1_cleanup_count} files deleted)")
+            if cache_cleanup_count:
+                output_lines.append(f"  - キャッシュ削除 ({cache_cleanup_count} folders deleted)")
 
             if skipped_chart_dirs:
                 self.progress_update.emit(
@@ -3605,10 +3646,14 @@ class MainWindow(QMainWindow):
         ocio_layout_v = QVBoxLayout()
         self.step2_only_checkbox = self._create_step_toggle("idt")
         ocio_layout_v.addWidget(self.step2_only_checkbox)
-        self.delete_step1_after_step2_checkbox = QCheckBox("IDT適用前のデータを削除")
-        self.delete_step1_after_step2_checkbox.setChecked(False)
-        self.delete_step1_after_step2_checkbox.toggled.connect(self.refresh_output_preview_labels)
-        ocio_layout_v.addWidget(self.delete_step1_after_step2_checkbox)
+        self.cache_mode_checkbox = QCheckBox("Cache Mode")
+        self.cache_mode_checkbox.setChecked(True)
+        self.cache_mode_checkbox.toggled.connect(self.refresh_output_preview_labels)
+        ocio_layout_v.addWidget(self.cache_mode_checkbox)
+        self.delete_cache_checkbox = QCheckBox("Delete Cache")
+        self.delete_cache_checkbox.setChecked(False)
+        self.delete_cache_checkbox.toggled.connect(self.refresh_output_preview_labels)
+        ocio_layout_v.addWidget(self.delete_cache_checkbox)
 
         nuke_label = QLabel("IDT バックエンド")
         ocio_layout_v.addWidget(nuke_label)
@@ -4204,8 +4249,10 @@ class MainWindow(QMainWindow):
             )
             if step4_auto_mode:
                 step2_text += " [CHJ2 full auto: *_sun は TIFF 32-bit float に自動上書き]"
-            if self.delete_step1_after_step2_checkbox.isChecked():
-                step2_text += " [Step2後にStep1データ削除]"
+            if not self.cache_mode_checkbox.isChecked():
+                step2_text += " [キャッシュ無効]"
+            elif self.delete_cache_checkbox.isChecked():
+                step2_text += " [完了後にキャッシュ削除]"
         elif run_step2 and darktable_selected:
             step2_text = (
                 f"Step 2 [{self._display_step_state(run_step2)}]: Darktable選択時は無効 "
@@ -4330,9 +4377,10 @@ class MainWindow(QMainWindow):
         self.workflow_combo.setEnabled(run_step1)
         self.step2_only_checkbox.setEnabled(not darktable_selected)
         step2_enabled = run_step2 and (not darktable_selected)
-        if not step2_enabled and self.delete_step1_after_step2_checkbox.isChecked():
-            self.delete_step1_after_step2_checkbox.setChecked(False)
-        self.delete_step1_after_step2_checkbox.setEnabled(step2_enabled)
+        cache_on = self.cache_mode_checkbox.isChecked()
+        if not cache_on and self.delete_cache_checkbox.isChecked():
+            self.delete_cache_checkbox.setChecked(False)
+        self.delete_cache_checkbox.setEnabled(cache_on)
         self.nuke_combo.setEnabled(step2_enabled and not self._nuke_combo_preset_locked)
         self.idt_output_format_combo.setEnabled(step2_enabled)
         self.idt_output_bit_depth_combo.setEnabled(step2_enabled)
@@ -4836,8 +4884,9 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"IDT output: {fmt_label} / {depth_label}\n")
             if auto_step4_chj2:
                 self.log_text.append("IDT auto-override: CHJ2 full auto では *_sun を TIFF 32-bit float で出力\n")
-            if self.delete_step1_after_step2_checkbox.isChecked():
-                self.log_text.append("Step2後に Step1 TIFF を削除: ON\n")
+            self.log_text.append(f"キャッシュモード: {'ON' if self.cache_mode_checkbox.isChecked() else 'OFF'}\n")
+            if self.delete_cache_checkbox.isChecked():
+                self.log_text.append("完了後にキャッシュ削除 (Step1+Step2): ON\n")
         if run_step3 and stitch_engine == "ptgui" and ptgui_template_override_path:
             self.log_text.append(f"PTGuiテンプレート override: {ptgui_template_override_path}\n")
         if run_step3 and stitch_engine == "nuke_merge" and stitch_nuke_exe:
@@ -4886,7 +4935,8 @@ class MainWindow(QMainWindow):
             run_step4=run_step4,
             auto_step4_chj2=auto_step4_chj2,
             chj2_mode=chj2_mode,
-            delete_step1_after_step2=(run_step2 and self.delete_step1_after_step2_checkbox.isChecked()),
+            cache_mode=self.cache_mode_checkbox.isChecked(),
+            delete_cache_after=(self.cache_mode_checkbox.isChecked() and self.delete_cache_checkbox.isChecked()),
             final_normal_exr=final_normal_exr,
             final_sun_exr=final_sun_exr,
             final_template_path=final_template_path,
