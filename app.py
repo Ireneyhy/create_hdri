@@ -56,6 +56,16 @@ from create_hdri_darktable import process_with_darktable
 import logging
 
 
+# Stable, reusable caches beside the RAW files (siblings of create_hdri_exported*) so
+# deterministic Step1 (dcraw/LibRaw TIFF) and Step2 (Nuke IDT ACEScg) output is derived
+# once and reused across runs instead of being regenerated into every new export dir.
+STEP1_CACHE_DIRNAME = "create_hdri_step1_cache"
+STEP2_CACHE_DIRNAME = "create_hdri_step2_cache"
+# Step2 ACEScg output filename: <stem>_ACEScg[_<NN>bit].<ext>. The bit-depth token is
+# new; the legacy form (no token) is still matched so older outputs keep working.
+_ACESCG_OUTPUT_RE = re.compile(r"_acescg(?:_\d+bit)?\.(?:exr|tif|tiff)$", re.IGNORECASE)
+
+
 def derive_step4_output_dir_from_normal_exr(normal_exr_path):
     """Derive Step4 default output path from normal EXR path + K_SHOW.
 
@@ -636,8 +646,11 @@ class WorkerThread(QThread):
         path_obj = Path(path_value)
         candidates = [path_obj] + list(path_obj.parents)
         for candidate in candidates:
-            name = str(candidate.name or "").lower()
-            if name == "create_hdri_exported" or name.startswith("create_hdri_exported_"):
+            name = str(candidate.name or "")
+            # Match the export DIR (create_hdri_exported[_NNN]) only - NOT generated
+            # files like create_hdri_exported_004_hdr.exr, which share the prefix and
+            # would otherwise be returned as a "directory" (mkdir then fails EEXIST).
+            if re.fullmatch(r"create_hdri_exported(_\d+)?", name, re.IGNORECASE):
                 return candidate
         return None
 
@@ -1209,8 +1222,9 @@ class WorkerThread(QThread):
         lower_name = exr_path.name.lower()
 
         base = exr_path.stem
-        if lower_name.endswith("_acescg.exr"):
-            base = exr_path.name[:-len("_ACEScg.exr")]
+        acescg_match = re.match(r"^(.*)_acescg(?:_\d+bit)?$", exr_path.stem, re.IGNORECASE)
+        if acescg_match:
+            base = acescg_match.group(1)
         # Step1 Nuke extra-render naming: *_nuke_exr16/exr32/tiff16/tiff32
         for suffix in ("_nuke_exr16", "_nuke_exr32", "_nuke_tiff16", "_nuke_tiff32", "_32f"):
             if base.lower().endswith(suffix):
@@ -1563,6 +1577,12 @@ class WorkerThread(QThread):
             export_dirs = [parent_dir / base_name]
 
         base = build_output_basename(raw_path, self.color_suffix)
+        # Prefer the stable Step1 cache (reused across runs) when present.
+        cache_dir = self._get_step1_cache_dir(raw_path)
+        for candidate_name in (f"{base}.tiff", f"{base}.tif"):
+            cached = cache_dir / candidate_name
+            if cached.is_file():
+                return cached, export_dirs[0]
         for export_dir in export_dirs:
             step1_dir = self._get_step1_export_dir(export_dir)
             search_dirs = [step1_dir, export_dir]
@@ -1595,6 +1615,66 @@ class WorkerThread(QThread):
 
     def _get_step1_export_dir(self, export_dir):
         return Path(export_dir) / "step1_tiff"
+
+    def _get_step1_cache_dir(self, raw_path):
+        """Stable Step1 cache dir beside the RAW files, reused across runs."""
+        return Path(raw_path).parent / STEP1_CACHE_DIRNAME
+
+    @staticmethod
+    def _is_step1_cache_path(path):
+        return STEP1_CACHE_DIRNAME in Path(path).parts
+
+    @staticmethod
+    def _is_cache_path(path):
+        parts = Path(path).parts
+        return STEP1_CACHE_DIRNAME in parts or STEP2_CACHE_DIRNAME in parts
+
+    @staticmethod
+    def _is_acescg_output_name(name):
+        return bool(_ACESCG_OUTPUT_RE.search(str(name or "")))
+
+    def _get_step2_cache_dir(self, raw_path):
+        """Stable Step2 (IDT ACEScg) cache dir beside the RAW files, reused across runs."""
+        return Path(raw_path).parent / STEP2_CACHE_DIRNAME
+
+    def _idt_output_basename(self, stem, output_format, output_bit_depth):
+        """Step2 output filename, encoding format + bit depth: <stem>_ACEScg_<NN>bit.<ext>."""
+        depth = str(output_bit_depth or "16").strip()
+        return f"{stem}_ACEScg_{depth}bit{self._idt_output_suffix_for(output_format)}"
+
+    def _cached_step2_output(self, raw_path, source_tiff, output_format, output_bit_depth):
+        """Return an up-to-date cached Step2 ACEScg output for this RAW, or None.
+
+        The filename encodes format + bit depth, so a cache hit only occurs when both
+        match. Valid when the cached file exists, is non-empty, and is at least as new
+        as its Step1 TIFF source.
+        """
+        cache = self._get_step2_cache_dir(raw_path) / self._idt_output_basename(
+            Path(raw_path).stem, output_format, output_bit_depth
+        )
+        try:
+            src = Path(source_tiff) if source_tiff else None
+            src_mtime = src.stat().st_mtime if src and src.is_file() else 0.0
+            if cache.is_file() and cache.stat().st_size > 0 and cache.stat().st_mtime >= src_mtime:
+                return cache
+        except OSError:
+            return None
+        return None
+
+    def _cached_step1_tiff(self, raw_path, color_suffix):
+        """Return an up-to-date cached Step1 TIFF for this RAW, or None.
+
+        Valid when the cached TIFF exists, is non-empty, and is at least as new as
+        the source RAW (so a re-shot/replaced RAW invalidates the cache).
+        """
+        raw_path = Path(raw_path)
+        cached = self._get_step1_cache_dir(raw_path) / f"{build_output_basename(raw_path, color_suffix)}.tiff"
+        try:
+            if cached.is_file() and cached.stat().st_size > 0 and cached.stat().st_mtime >= raw_path.stat().st_mtime:
+                return cached
+        except OSError:
+            return None
+        return None
 
     def _get_step2_export_dir(self, export_dir, idt_tool=None, output_format=None):
         suffix = self._get_step2_export_suffix(idt_tool)
@@ -2087,9 +2167,13 @@ class WorkerThread(QThread):
                 })
                 continue
 
-            output_dir = derive_step4_output_dir_from_normal_exr(normal_exr)
-            if not output_dir:
+            if self.is_dev_session:
+                # DEV: keep outputs beside the Step3 source, never push to K_SHOW/Hdris.
                 output_dir = normal_exr.parent
+            else:
+                output_dir = derive_step4_output_dir_from_normal_exr(normal_exr)
+                if not output_dir:
+                    output_dir = normal_exr.parent
             output_dir = Path(output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
             report_dir = report_dir or output_dir
@@ -2227,9 +2311,9 @@ class WorkerThread(QThread):
             self.safe_emit(self.progress_update, f"入力フォルダ: {self.dng_dir}")
             self._check_abort()
             raw_exts = {".dng", ".raf", ".arw"}
-            raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts]
-            tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff")]
-            exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr"]
+            raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts and not self._is_cache_path(f)]
+            tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f)]
+            exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr" and not self._is_cache_path(f)]
             allow_direct_step3 = self.run_step3 and not (self.run_step1 or self.run_step2)
             allow_direct_step2_idt = self.run_step2 and self.idt_mode and (not self.run_step1)
 
@@ -2260,16 +2344,13 @@ class WorkerThread(QThread):
             direct_step3_theta_dngs = {}
             if allow_direct_step3:
                 acescg_exrs = sorted(
-                    [f for f in exr_files if f.name.lower().endswith("_acescg.exr")],
+                    [f for f in exr_files if self._is_acescg_output_name(f.name)],
                     key=lambda p: str(p),
                 )
                 for exr_path in acescg_exrs:
                     direct_step3_exrs.setdefault(exr_path.parent, []).append(exr_path)
                 acescg_tiffs = sorted(
-                    [
-                        f for f in tiff_files
-                        if f.name.lower().endswith("_acescg.tif") or f.name.lower().endswith("_acescg.tiff")
-                    ],
+                    [f for f in tiff_files if self._is_acescg_output_name(f.name)],
                     key=lambda p: str(p),
                 )
                 for tiff_path in acescg_tiffs:
@@ -2314,28 +2395,36 @@ class WorkerThread(QThread):
                         export_dir = self._prepare_export_dir(directory)
                         processed_dirs[directory] = export_dir
 
-                    self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
-                    used_libraw = False
-
                     if self.idt_mode or self.workflow != "darktable":
-                        used_libraw = True
                         camera_model = self._detect_camera_model(raw_path)
                         is_theta_z1 = self._normalize_camera_model(camera_model) in {"RICOH THETA Z1", "THETA Z1"}
                         libraw_color_suffix = "rec2020" if is_theta_z1 else self.color_suffix
-                        if is_theta_z1:
+                        cached_tiff = self._cached_step1_tiff(raw_path, libraw_color_suffix)
+                        if cached_tiff is not None:
+                            final_tiff = cached_tiff
                             self.progress_update.emit(
-                                "  THETA Z1 検出: Step1 は -o 5 / gamma 2.4-12.92 で TIFF 出力します（_rec2020 suffix）"
+                                f"[{i}/{len(raw_files)}] Step1 キャッシュ再利用: {raw_path.name} → {cached_tiff.name}"
                             )
-                        final_tiff = process_with_libraw(
-                            self.config,
-                            raw_path,
-                            self._get_step1_export_dir(export_dir),
-                            libraw_color_suffix,
-                            idt_mode=self.idt_mode,
-                            camera_model=camera_model,
-                            should_abort=self.is_aborted,
-                        )
+                        else:
+                            self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
+                            if is_theta_z1:
+                                self.progress_update.emit(
+                                    "  THETA Z1 検出: Step1 は -o 5 / gamma 2.4-12.92 で TIFF 出力します（_rec2020 suffix）"
+                                )
+                            final_tiff = process_with_libraw(
+                                self.config,
+                                raw_path,
+                                self._get_step1_cache_dir(raw_path),
+                                libraw_color_suffix,
+                                idt_mode=self.idt_mode,
+                                camera_model=camera_model,
+                                should_abort=self.is_aborted,
+                            )
+                            if final_tiff:
+                                self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {final_tiff.name}")
+                                run_exiftool(self.config, raw_path, final_tiff)
                     else:
+                        self.progress_update.emit(f"[{i}/{len(raw_files)}] Converting: {raw_path.name}")
                         final_tiff = process_with_darktable(
                             self.config,
                             raw_path,
@@ -2348,10 +2437,6 @@ class WorkerThread(QThread):
                     if not final_tiff:
                         self.finished.emit(False, f"Step 1 failed: TIFF変換に失敗しました: {raw_path.name}")
                         return
-
-                    if used_libraw:
-                        self.progress_update.emit(f"  EXIF コピー: {raw_path.name} → {final_tiff.name}")
-                        run_exiftool(self.config, raw_path, final_tiff)
 
                     raw_items.append((raw_path, final_tiff, export_dir))
                     self.progress_update.emit(f"✓ Step1作成: {raw_path.name}")
@@ -2460,19 +2545,27 @@ class WorkerThread(QThread):
                         if force_sun_tiff32:
                             output_format = "tiff"
                             output_bit_depth = "32"
-                        output_suffix = self._idt_output_suffix_for(output_format)
                         output_label = self._idt_output_label_for(output_format, output_bit_depth)
-                        export_root = self._normalize_export_root(export_dir)
-                        step2_key = (export_root, output_format)
-                        step2_export_dir = step2_run_export_dirs.get(step2_key)
-                        if step2_export_dir is None:
-                            step2_export_dir = self._prepare_step2_export_dir(
-                                export_root,
-                                idt_tool,
-                                output_format=output_format,
+
+                        # Step2 cache: output lives beside the RAW in create_hdri_step2_cache,
+                        # keyed by format + bit depth via the filename. Reuse it when both match
+                        # and the Step1 TIFF source is not newer; otherwise (re)derive via Nuke.
+                        cache_dir = self._get_step2_cache_dir(source_path)
+                        acescg_output = cache_dir / self._idt_output_basename(
+                            source_path.stem, output_format, output_bit_depth
+                        )
+                        cached_acescg = self._cached_step2_output(
+                            source_path, tiff_path, output_format, output_bit_depth
+                        )
+                        if cached_acescg is not None:
+                            self.progress_update.emit(
+                                f"[{i}/{len(raw_items)}] Step2 キャッシュ再利用: {source_path.name} → {cached_acescg.name}"
                             )
-                            step2_run_export_dirs[step2_key] = step2_export_dir
-                        acescg_output = step2_export_dir / f"{source_path.stem}_ACEScg{output_suffix}"
+                            step2_outputs_by_source[Path(source_path)] = cached_acescg
+                            self.progress_update.emit(f"✓ Completed: {source_path.name}")
+                            continue
+
+                        cache_dir.mkdir(parents=True, exist_ok=True)
                         self.progress_update.emit(
                             f"IDT適用: {ocio_in} -> {self.ocio_output_space} 出力: {acescg_output.name} ({output_label})"
                         )
@@ -2624,44 +2717,37 @@ class WorkerThread(QThread):
                         acescg_image = step2_outputs_by_source.get(Path(raw_path))
                         if not acescg_image:
                             export_root = self._normalize_export_root(export_dir)
-                            candidates = []
+                            # Search the Step2 cache first (where Step2 now writes), then
+                            # any legacy per-run step2_* dirs. Match both <stem>_ACEScg.<ext>
+                            # and the new <stem>_ACEScg_<NN>bit.<ext> names.
+                            search_dirs = [self._get_step2_cache_dir(raw_path)]
                             for fmt in ("exr", "tiff"):
-                                step2_export_dir = step2_run_export_dirs.get((export_root, fmt))
-                                if step2_export_dir is None:
-                                    step2_export_dir = self._find_latest_step2_export_dir(
-                                        export_root,
-                                        idt_tool,
-                                        output_format=fmt,
-                                    )
-                                if step2_export_dir is None:
-                                    step2_export_dir = self._get_step2_export_dir(
-                                        export_root,
-                                        idt_tool,
-                                        output_format=fmt,
-                                    )
-                                candidate = step2_export_dir / f"{raw_path.stem}_ACEScg{self._idt_output_suffix_for(fmt)}"
-                                if candidate.exists():
-                                    candidates.append(candidate)
+                                legacy = self._find_latest_step2_export_dir(
+                                    export_root, idt_tool, output_format=fmt
+                                ) or self._get_step2_export_dir(
+                                    export_root, idt_tool, output_format=fmt
+                                )
+                                if legacy not in search_dirs:
+                                    search_dirs.append(legacy)
+                            candidates = []
+                            for search_dir in search_dirs:
+                                if not search_dir or not Path(search_dir).is_dir():
+                                    continue
+                                for c in Path(search_dir).glob(f"{raw_path.stem}_ACEScg*"):
+                                    if c.is_file() and self._is_acescg_output_name(c.name):
+                                        candidates.append(c)
                             if not candidates:
-                                expected_exr = self._get_step2_export_dir(
-                                    export_root,
-                                    idt_tool,
-                                    output_format="exr",
-                                ) / f"{raw_path.stem}_ACEScg.exr"
-                                expected_tiff = self._get_step2_export_dir(
-                                    export_root,
-                                    idt_tool,
-                                    output_format="tiff",
-                                ) / f"{raw_path.stem}_ACEScg.tiff"
                                 self.finished.emit(
                                     False,
                                     "Step 3 failed: ACEScg出力が見つかりません: "
-                                    f"{expected_exr} または {expected_tiff}",
+                                    f"{self._get_step2_cache_dir(raw_path)} / {raw_path.stem}_ACEScg*",
                                 )
                                 return
                             candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                             acescg_image = candidates[0]
-                        ptgui_export_dir = _resolve_ptgui_export_dir(acescg_image.parent)
+                        # Derive the Step3 dir from the run's export dir (not the ACEScg
+                        # file location) so a cached/relocated ACEScg still maps correctly.
+                        ptgui_export_dir = _resolve_ptgui_export_dir(export_dir)
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(acescg_image)
                         source_meta = self._get_source_exposure_metadata(raw_path)
                         if source_meta:
@@ -3285,6 +3371,7 @@ class WorkerThread(QThread):
         except InterruptedError:
             self.finished.emit(False, "キャンセルされました。")
         except Exception as e:
+            logging.exception("HDRI run failed with an unhandled exception")
             self.finished.emit(False, f"Error: {str(e)}")
 
 
@@ -4325,7 +4412,10 @@ class MainWindow(QMainWindow):
 
     def _confirm_step2_metadata(self, process_input_dir):
         tiff_files = sorted(
-            [f for f in Path(process_input_dir).rglob("*") if f.suffix.lower() in (".tif", ".tiff")],
+            [
+                f for f in Path(process_input_dir).rglob("*")
+                if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f)
+            ],
             key=lambda p: str(p),
         )
         if not tiff_files:
