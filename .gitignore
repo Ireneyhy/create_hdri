@@ -2,6 +2,8 @@
 /_logs/
 /.vscode/
 .idea
+__pycache__/
+*.pyc
 /nuke_merge/data/
 .codex
 /nuke_merge/Nuke_HDRI_Merge_v2.nk
