@@ -1643,6 +1643,23 @@ class WorkerThread(QThread):
         return STEP1_CACHE_DIRNAME in parts or STEP2_CACHE_DIRNAME in parts
 
     @staticmethod
+    def _is_stitched_output_path(path):
+        """True if path is a GENERATED Step3/Step4 result (panorama / Nuke merge /
+        final composite) living under a create_hdri_exported* dir. These are
+        outputs, never valid Step3 INPUTS, so a prior run's results must not be
+        re-ingested as fresh input (which would create bogus, metadata-less PTGui
+        groups). step1_tiff* and step2_* are intentionally NOT excluded — they are
+        legitimate direct inputs for the two-phase Step1→Step3 / Step2→Step3 flows."""
+        parts = [str(p).lower() for p in Path(path).parts]
+        in_export = any(
+            p == "create_hdri_exported" or p.startswith("create_hdri_exported_")
+            for p in parts
+        )
+        if not in_export:
+            return False
+        return any(p.startswith("step3_") or p.startswith("step4_") for p in parts)
+
+    @staticmethod
     def _is_acescg_output_name(name):
         return bool(_ACESCG_OUTPUT_RE.search(str(name or "")))
 
@@ -2052,29 +2069,6 @@ class WorkerThread(QThread):
                 candidates.append(image_files[0])
         return candidates
 
-    def _export_step3_panoramas_to_final_sets(self, step3_dirs=None):
-        self._emit_log_divider("Step 3 post: panorama final-set export", "-")
-        exr_candidates = self._find_latest_step3_exr_candidates(
-            step3_dirs=step3_dirs,
-            suffixes=(".exr", ".tif", ".tiff"),
-        )
-        export_sources = [p for p in exr_candidates if self._is_final_panorama_source(p)]
-        if not export_sources:
-            return True, "No Step3 panorama image found for final-set export.", []
-
-        exported_dirs = []
-        failed = []
-        for source_exr in sorted(export_sources, key=lambda p: str(p)):
-            ok, detail, output_dir = self._run_final_panorama_export(source_exr)
-            if ok:
-                exported_dirs.append(output_dir)
-            else:
-                failed.append(f"{source_exr}: {detail}")
-
-        if failed:
-            return False, "\n".join(failed), exported_dirs
-        return True, f"Exported {len(exported_dirs)} panorama final set(s).", exported_dirs
-
     def _run_auto_chj2_final_composite(self, step3_dirs=None, chart_status_by_key=None):
         nuke_exe = self._resolve_stitch_nuke_exe()
 
@@ -2347,9 +2341,9 @@ class WorkerThread(QThread):
             self.safe_emit(self.progress_update, f"入力フォルダ: {self.dng_dir}")
             self._check_abort()
             raw_exts = {".dng", ".raf", ".arw"}
-            raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts and not self._is_cache_path(f)]
-            tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f)]
-            exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr" and not self._is_cache_path(f)]
+            raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
+            tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
+            exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr" and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
             allow_direct_step3 = self.run_step3 and not (self.run_step1 or self.run_step2)
             allow_direct_step2_idt = self.run_step2 and self.idt_mode and (not self.run_step1)
 
@@ -3328,16 +3322,6 @@ class WorkerThread(QThread):
                 stitch_output_label = "Nuke Merge (THETA Z1 / Rec2020 TIFF)"
 
             auto_report_path = None
-            panorama_export_dirs = []
-            panorama_export_msg = ""
-            if self.run_step3 and self.stitch_engine == "ptgui" and not self.run_step4:
-                step3_dirs_for_export = sorted(current_step3_export_dirs, key=lambda p: str(p))
-                ok_export, panorama_export_msg, panorama_export_dirs = self._export_step3_panoramas_to_final_sets(
-                    step3_dirs=step3_dirs_for_export,
-                )
-                if not ok_export:
-                    self.finished.emit(False, f"Step 3 final-set export failed:\n{panorama_export_msg}")
-                    return
 
             if self.run_step4 and self.auto_step4_chj2:
                 step3_dirs_for_auto = sorted(current_step3_export_dirs, key=lambda p: str(p))
@@ -3382,7 +3366,7 @@ class WorkerThread(QThread):
                 else:
                     completed_steps.append("Step 3: PTGui スティッチ")
             if self.run_step4 and self.auto_step4_chj2:
-                completed_steps.append("Step 4: CHJ2 Auto Final Composite")
+                completed_steps.append("Step 4: CHJ2 Auto Final HDRI Output")
 
             output_lines = ["実行ステップ:"] + [f"  - {step}" for step in completed_steps]
             output_lines.append("出力:")
@@ -3400,13 +3384,6 @@ class WorkerThread(QThread):
                     output_lines.append(f"  - ACEScg {self._idt_output_label()} (IDT適用済み)")
             if stitch_output_label:
                 output_lines.append(f"  - {stitch_output_label}")
-            if panorama_export_dirs:
-                output_lines.append(
-                    "  - Step3 panorama final sets: "
-                    + ", ".join(str(p) for p in sorted({Path(p) for p in panorama_export_dirs}, key=lambda p: str(p)))
-                )
-            elif panorama_export_msg and self.run_step3 and self.stitch_engine == "ptgui" and not self.run_step4:
-                output_lines.append(f"  - Step3 panorama final sets: {panorama_export_msg}")
             if auto_report_path:
                 output_lines.append(f"  - Auto composite report: {auto_report_path}")
             if cache_cleanup_count:
@@ -3462,8 +3439,6 @@ class MainWindow(QMainWindow):
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
-        self.compact_ui_log = not self.is_dev_session
-        self._suppressed_progress_lines = 0
         self._auto_set_path_steps = False
         self._nuke_combo_preset_locked = False
         self._cached_merge_input_mode = None
@@ -3647,11 +3622,11 @@ class MainWindow(QMainWindow):
         # Cache (applies to BOTH Step 1 and Step 2 intermediates)
         self.cache_group = QGroupBox("キャッシュ（Step1 / Step2 中間ファイル）")
         cache_layout = QVBoxLayout()
-        self.cache_mode_checkbox = QCheckBox("Cache Mode（Step1/Step2 を再利用）")
+        self.cache_mode_checkbox = QCheckBox("Cache Mode")
         self.cache_mode_checkbox.setChecked(True)
         self.cache_mode_checkbox.toggled.connect(self.refresh_output_preview_labels)
         cache_layout.addWidget(self.cache_mode_checkbox)
-        self.delete_cache_checkbox = QCheckBox("Delete Cache（完了後に Step1+Step2 キャッシュを削除）")
+        self.delete_cache_checkbox = QCheckBox("Delete Cache")
         self.delete_cache_checkbox.setChecked(False)
         self.delete_cache_checkbox.toggled.connect(self.refresh_output_preview_labels)
         cache_layout.addWidget(self.delete_cache_checkbox)
@@ -3740,8 +3715,8 @@ class MainWindow(QMainWindow):
         self.ptgui_group.setLayout(ptgui_layout)
         layout.addWidget(self.ptgui_group)
 
-        # Step 4: Final sun composite
-        self.step4_group = QGroupBox("Step 4: Final Sun Composite")
+        # Step 4: Final HDRI output (sun composite, or panorama re-render when no sun)
+        self.step4_group = QGroupBox("Step 4: Final HDRI Output")
         step4_layout = QVBoxLayout()
         self.step4_only_checkbox = self._create_step_toggle("final_comp")
         step4_layout.addWidget(self.step4_only_checkbox)
@@ -3790,7 +3765,7 @@ class MainWindow(QMainWindow):
         final_output_layout.addWidget(self.final_output_dir_browse_btn)
         step4_layout.addLayout(final_output_layout)
 
-        self.final_note_label = QLabel("※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。")
+        self.final_note_label = QLabel("※ sun bracket あり → Nuke テンプレートで sun 合成。sun なし → パノラマを再出力。いずれも master/4k/2k/1k EXR。")
         self.final_note_label.setWordWrap(True)
         step4_layout.addWidget(self.final_note_label)
         self.step4_group.setLayout(step4_layout)
@@ -4038,12 +4013,17 @@ class MainWindow(QMainWindow):
             return
 
         if preset == "common":
-            self.step1_only_checkbox.setChecked(True)
+            # COMMON default: feed THETA Z1 RAW DNG directly to PTGui (Step3-only,
+            # thetaz1_template_for_raw.pts). No develop/IDT step runs, so cache is off.
+            self.cache_mode_checkbox.setChecked(False)
+            self.step1_only_checkbox.setChecked(False)
             self.step2_only_checkbox.setChecked(False)
             self.step3_only_checkbox.setChecked(True)
             self.step4_only_checkbox.setChecked(False)
             self.workflow_combo.setCurrentIndex(0)  # LibRaw
-            self.stitch_engine_combo.setCurrentIndex(1)  # Nuke Merge
+            ptgui_index = self.stitch_engine_combo.findData("ptgui")
+            if ptgui_index >= 0:
+                self.stitch_engine_combo.setCurrentIndex(ptgui_index)
             self.ocio_config_path = self.show_ocio_config_path
             self.nuke_merge_ocio_env_path = self.common_ocio_config_path
             self.ocio_display_label.setText(f"OCIO Config: {self.common_ocio_config_path or '(K_SHOW is not set)'}")
@@ -4156,8 +4136,7 @@ class MainWindow(QMainWindow):
             self.stitch_note_label.setText("※ Sun/Chart 入力を検出: Sun 用PTGuiテンプレートを使用します。")
         elif stitch_engine == "nuke_merge":
             self.stitch_note_label.setText("※ Nuke Merge は THETA Z1 の Step1 出力 *_rec2020.tiff を使用します。")
-        else:
-            self.stitch_note_label.setText("※ PTGui のライセンスが必要です。")
+
         self.update_step_sections_enabled()
         self.refresh_output_preview_labels()
 
@@ -4312,14 +4291,15 @@ class MainWindow(QMainWindow):
         if run_step4:
             if step4_auto_mode:
                 step4_text = (
-                    f"Step 4 [{self._display_step_state(run_step4)}]: CHJ2 自動最終合成 "
+                    f"Step 4 [{self._display_step_state(run_step4)}]: CHJ2 自動 Final HDRI 出力 "
                     "(Step3 の *_bracket / *_bracket_sun を自動ペア化), "
+                    "sun あり→Nuke合成 / sun なし→パノラマ再出力, "
                     "出力: EXR 32-bit float (master + 4k + 2k + 1k) + markdown report"
                 )
             else:
                 step4_text = (
-                    f"Step 4 [{self._display_step_state(run_step4)}]: EXR 32-bit float "
-                    "(master + 4k + 2k + 1k), カラースペース/処理: Nukeテンプレート準拠"
+                    f"Step 4 [{self._display_step_state(run_step4)}]: Final HDRI 出力 "
+                    "(master + 4k + 2k + 1k EXR), sun あり→Nuke合成 / sun なし→パノラマ再出力"
                 )
         else:
             step4_text = f"Step 4 [{self._display_step_state(run_step4)}]: 実行しません"
@@ -4396,6 +4376,8 @@ class MainWindow(QMainWindow):
         run_step1, run_step2, run_step3, run_step4 = self.get_step_flags()
         darktable_selected = self.workflow_combo.currentData() == "darktable"
         step4_allowed = self.show_preset_combo.currentData() == "chj2"
+        # Step 4 is a CHJ2-only step; grey out the entire group off-CHJ2.
+        self.step4_group.setEnabled(step4_allowed)
         self.step4_only_checkbox.setEnabled(step4_allowed)
         if (not step4_allowed) and self.step4_only_checkbox.isChecked():
             self.step4_only_checkbox.setChecked(False)
@@ -4429,12 +4411,12 @@ class MainWindow(QMainWindow):
         self.final_output_dir_browse_btn.setEnabled(step4_manual_mode)
         if step4_auto_mode:
             self.final_note_label.setText(
-                "※ CHJ2 自動最終合成: Step3 の *_bracket / *_bracket_sun を自動ペア化して "
-                "master/4k/2k/1k EXR を出力し、Markdown レポートを保存します。"
+                "※ CHJ2 自動: Step3 の *_bracket / *_bracket_sun を自動ペア化。sun あり→Nuke合成 / "
+                "sun なし→パノラマ再出力。master/4k/2k/1k EXR + Markdown レポート。"
             )
         else:
             self.final_note_label.setText(
-                "※ user 指定の 2 つの EXR を Nuke テンプレートで合成し、master/4k/2k/1k EXR を出力します。"
+                "※ normal + sun EXR を Nuke テンプレートで合成 (sun なしならパノラマ再出力)、master/4k/2k/1k EXR を出力します。"
             )
         self.final_note_label.setEnabled(step4_controls_enabled)
         self.preview_content_widget.setVisible(self.preview_section_toggle.isChecked())
@@ -4893,7 +4875,7 @@ class MainWindow(QMainWindow):
             if auto_step4_chj2:
                 step_labels.append("Step4 CHJ2 自動 Final Composite")
             else:
-                step_labels.append("Step4 Final Sun Composite")
+                step_labels.append("Step4 Final HDRI Output")
         self.log_text.append("処理を開始します")
         all_dirs_for_log = [process_input_dir] + list(self._dir_queue)
         if len(all_dirs_for_log) == 1:
@@ -4995,25 +4977,13 @@ class MainWindow(QMainWindow):
 
     def update_progress(self, message):
         """Update progress in the log output."""
-        text = str(message or "")
-        if self.compact_ui_log and self._is_noisy_progress_line(text):
-            self._suppressed_progress_lines += 1
-            return
-
-        if self._suppressed_progress_lines > 0:
-            self.log_text.append(f"... {self._suppressed_progress_lines} 件の詳細ログを省略")
-            self._suppressed_progress_lines = 0
-        self.log_text.append(text)
+        self.log_text.append(str(message or ""))
 
     def processing_finished(self, success, message):
         """Handle completion of processing."""
         # Re-enable Qt log handler after subprocess work is done
         if self.log_handler:
             logging.getLogger().addHandler(self.log_handler)
-
-        if self._suppressed_progress_lines > 0:
-            self.log_text.append(f"... {self._suppressed_progress_lines} 件の詳細ログを省略")
-            self._suppressed_progress_lines = 0
 
         if success:
             self.log_text.append(f"\n✓ 完了: HDRI作成が完了しました。\n{message}")
@@ -5088,42 +5058,6 @@ class MainWindow(QMainWindow):
                     self.worker = None
 
             QTimer.singleShot(100, cleanup)
-
-    @staticmethod
-    def _is_high_signal_progress_line(text):
-        lowered = str(text or "").lower()
-        high_signal_tokens = (
-            "error",
-            "failed",
-            "warning",
-            "traceback",
-            "exception",
-            "失敗",
-            "エラー",
-            "警告",
-            "中止",
-        )
-        return any(token in lowered for token in high_signal_tokens)
-
-    def _is_noisy_progress_line(self, text):
-        line = str(text or "")
-        stripped = line.strip()
-        if not stripped:
-            return False
-
-        # File lists and command-tail detail lines are the main UI noise.
-        if line.startswith("  - ") or line.startswith("    - "):
-            return True
-        if line.startswith("    ") and not self._is_high_signal_progress_line(line):
-            return True
-
-        # Per-file confirmation lines quickly flood the UI log.
-        if stripped.startswith("✓ Completed:") or stripped.startswith("✓ Step1作成:"):
-            return True
-        if stripped.startswith("EXIF コピー:") or stripped.startswith("  EXIF コピー:"):
-            return True
-
-        return False
 
 
 def main():
