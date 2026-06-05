@@ -50,7 +50,7 @@ from create_hdri_core import (
     Config, setup_logging, run_command, process_with_libraw,
     run_exiftool, run_ptgui_stitch, build_output_basename,
     read_source_exposure_metadata, tag_exr_acescg_chromaticities,
-    tag_tiff_acescg_icc,
+    tag_tiff_acescg_icc, no_window_kwargs,
 )
 from create_hdri_darktable import process_with_darktable
 import logging
@@ -376,7 +376,7 @@ class WorkerThread(QThread):
                 "-Model",
                 str(raw_path),
             ]
-            out = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace")
+            out = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", **no_window_kwargs())
             vals = [v.strip() for v in out.splitlines() if v.strip()]
             return vals[0] if vals else None
         except Exception:
@@ -1340,6 +1340,7 @@ class WorkerThread(QThread):
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                **no_window_kwargs(),
             )
         except Exception as e:
             self.progress_update.emit(f"  Nuke Merge 実行例外: {e}")
@@ -1360,6 +1361,14 @@ class WorkerThread(QThread):
 
         if proc.returncode != 0:
             detail = f"Nuke Merge プロセスが異常終了しました (exit={proc.returncode})"
+            self.progress_update.emit(f"  {detail}")
+            return False, detail
+
+        # Exit code 0 does not guarantee a merge happened: if no TIFFs were
+        # found, Nuke connects no Read nodes and renders nothing, yet still
+        # exits cleanly. Treat that as a failure so it isn't reported as ✓.
+        if "No .tiff files found" in (proc.stdout or ""):
+            detail = f"Nuke Merge: 入力 TIFF が見つかりません（{input_dir}）。出力は生成されていません。"
             self.progress_update.emit(f"  {detail}")
             return False, detail
 
@@ -1457,6 +1466,7 @@ class WorkerThread(QThread):
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                **no_window_kwargs(),
             )
         except Exception as e:
             self.progress_update.emit(f"  Final comp 実行例外: {e}")
@@ -1516,6 +1526,7 @@ class WorkerThread(QThread):
                 encoding="utf-8",
                 errors="replace",
                 env=self._metadata_tool_env(),
+                **no_window_kwargs(),
             )
         except Exception as e:
             return False, f"oiiotool 実行例外: {e}"
@@ -3295,7 +3306,16 @@ class WorkerThread(QThread):
                     self.progress_update.emit(f"Nuke Merge: {export_dir} ({len(inputs_sorted)} files)")
                     for p in inputs_sorted:
                         self.progress_update.emit(f"  - {p.name}")
-                    input_root = merge_input_roots.get(export_dir, Path(export_dir).parent)
+                    # Point Nuke Merge at the directory that actually holds the
+                    # Step1 *_rec2020 TIFFs. With Cache Mode ON these live in the
+                    # sibling create_hdri_step1_cache/ (not under create_hdri_exported),
+                    # so derive the input dir from the collected TIFFs themselves
+                    # rather than assuming the export root.
+                    tiff_parents = {p.parent for p in inputs_sorted}
+                    if len(tiff_parents) == 1:
+                        input_root = next(iter(tiff_parents))
+                    else:
+                        input_root = merge_input_roots.get(export_dir, Path(export_dir).parent)
                     ok, detail = self._run_nuke_merge(nuke_exe, export_dir, input_root)
                     if not ok:
                         if self.is_aborted():
@@ -3624,6 +3644,20 @@ class MainWindow(QMainWindow):
         preview_group.setLayout(preview_layout)
         layout.addWidget(preview_group)
 
+        # Cache (applies to BOTH Step 1 and Step 2 intermediates)
+        self.cache_group = QGroupBox("キャッシュ（Step1 / Step2 中間ファイル）")
+        cache_layout = QVBoxLayout()
+        self.cache_mode_checkbox = QCheckBox("Cache Mode（Step1/Step2 を再利用）")
+        self.cache_mode_checkbox.setChecked(True)
+        self.cache_mode_checkbox.toggled.connect(self.refresh_output_preview_labels)
+        cache_layout.addWidget(self.cache_mode_checkbox)
+        self.delete_cache_checkbox = QCheckBox("Delete Cache（完了後に Step1+Step2 キャッシュを削除）")
+        self.delete_cache_checkbox.setChecked(False)
+        self.delete_cache_checkbox.toggled.connect(self.refresh_output_preview_labels)
+        cache_layout.addWidget(self.delete_cache_checkbox)
+        self.cache_group.setLayout(cache_layout)
+        layout.addWidget(self.cache_group)
+
         # Step 1: Develop
         self.workflow_group = QGroupBox("Step 1: 現像")
         workflow_layout = QVBoxLayout()
@@ -3646,14 +3680,6 @@ class MainWindow(QMainWindow):
         ocio_layout_v = QVBoxLayout()
         self.step2_only_checkbox = self._create_step_toggle("idt")
         ocio_layout_v.addWidget(self.step2_only_checkbox)
-        self.cache_mode_checkbox = QCheckBox("Cache Mode")
-        self.cache_mode_checkbox.setChecked(True)
-        self.cache_mode_checkbox.toggled.connect(self.refresh_output_preview_labels)
-        ocio_layout_v.addWidget(self.cache_mode_checkbox)
-        self.delete_cache_checkbox = QCheckBox("Delete Cache")
-        self.delete_cache_checkbox.setChecked(False)
-        self.delete_cache_checkbox.toggled.connect(self.refresh_output_preview_labels)
-        ocio_layout_v.addWidget(self.delete_cache_checkbox)
 
         nuke_label = QLabel("IDT バックエンド")
         ocio_layout_v.addWidget(nuke_label)
@@ -4450,6 +4476,7 @@ class MainWindow(QMainWindow):
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                **no_window_kwargs(),
             )
         except Exception:
             return True

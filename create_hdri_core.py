@@ -28,6 +28,26 @@ ACESCG_CHROMATICITIES = (
 )
 
 
+def no_window_kwargs():
+    """subprocess kwargs that stop child console windows from popping up and
+    stealing foreground focus on Windows. No-op on Linux/macOS.
+
+    Each external tool launched during a run (dcraw_emu, exiftool, oiiotool,
+    Nuke, PTGui) otherwise briefly opens a console window that grabs focus —
+    disruptive when working in another app while HDRIs render, and especially
+    noticeable in Step1 where dcraw_emu/exiftool run once per RAW.
+    """
+    if sys.platform != "win32":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": startupinfo,
+    }
+
+
 def _get_k_tools_root():
     """Return K_TOOLS_ROOT as a Path, or None when unset."""
     value = os.getenv("K_TOOLS_ROOT")
@@ -316,6 +336,7 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
                     encoding="utf-8",
                     errors="replace",
                     env=env,
+                    **no_window_kwargs(),
                 )
 
                 while process.poll() is None:
@@ -343,6 +364,7 @@ def run_command(command_list, purpose="command", env=None, capture_output=True, 
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                **no_window_kwargs(),
             )
             while process.poll() is None:
                 if should_abort and should_abort():
@@ -455,6 +477,7 @@ def read_source_exposure_metadata(exiftool_path, source_file):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            **no_window_kwargs(),
         )
         payload = json.loads(result.stdout) if result.stdout else []
         if not payload:
@@ -928,7 +951,7 @@ def embed_exr_metadata(source_raw, target_exr, exiftool_path):
             "-s3",  # Values only
             str(source_raw),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", **no_window_kwargs())
         if result.returncode != 0:
             return False
 
@@ -946,7 +969,7 @@ def embed_exr_metadata(source_raw, target_exr, exiftool_path):
 
         # Run oiiotool
         logging.info(f"Running oiiotool to embed metadata: {' '.join(oiiotool_cmd[:10])}...")
-        result = subprocess.run(oiiotool_cmd, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(oiiotool_cmd, capture_output=True, text=True, encoding="utf-8", **no_window_kwargs())
         if result.returncode == 0:
             logging.info(f"Successfully embedded EXIF metadata into {Path(target_exr).name}")
             return True
@@ -994,6 +1017,7 @@ def tag_exr_acescg_chromaticities(target_exr):
             encoding="utf-8",
             env=env,
             check=True,
+            **no_window_kwargs(),
         )
         if result.stderr:
             logging.debug(result.stderr.strip())
@@ -1040,6 +1064,7 @@ def tag_tiff_acescg_icc(config, target_tiff, icc_profile_path=None):
             text=True,
             encoding="utf-8",
             check=True,
+            **no_window_kwargs(),
         )
         if process.stdout:
             logging.debug(process.stdout.strip())
@@ -1129,6 +1154,7 @@ def run_exiftool(config, source_file, target_file):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            **no_window_kwargs(),
         )
         if process.stdout:
             logging.debug(process.stdout.strip())

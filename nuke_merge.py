@@ -108,7 +108,7 @@ def remap_paths():
             nodes_updated += 1
 
     if nodes_updated == 0:
-        print("[WARNING] No Read node paths were updated.")
+        print("[INFO] No Read node file paths needed OS remapping (no /mnt/tools or Y:/tools base found).")
 
 
 def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
@@ -126,7 +126,7 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     tiff_files = [f for f in tiff_files]
     if not tiff_files:
         print(f"[WARNING] No .tiff files found in {tiff_dir}")
-        return
+        return 0
 
     read_nodes = []
     for tiff_name in tiff_files:
@@ -186,16 +186,20 @@ def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):
     merge_node = nuke.toNode(merge_node_name)
     if not merge_node:
         print(f"[ERROR] Merge node {merge_node_name} not found")
-        return
+        return 0
 
     # Clear existing connections
     for i in range(merge_node.inputs()):
         merge_node.setInput(i, None)
 
     # Connect sorted Read nodes
+    connected = 0
     for i, (exposure_bias, read_node) in enumerate(read_nodes):
         merge_node.setInput(i, read_node)
+        connected += 1
         print(f"[INFO] Connected {read_node['file'].value()} (ExposureBiasValue {exposure_bias}) to input {i}")
+
+    return connected
 
 
 def resolve_tiff_input_dir(directory):
@@ -314,13 +318,13 @@ def process_directory(output_directory, nuke_file, input_directory=None):
     """
     if not os.path.isdir(output_directory):
         print(f"[ERROR] {output_directory} is not a valid directory.")
-        return
+        return False
 
     if input_directory is None:
         input_directory = output_directory
     if not os.path.isdir(input_directory):
         print(f"[ERROR] {input_directory} is not a valid input directory.")
-        return
+        return False
 
     nuke.scriptOpen(nuke_file)
     print(f"[INFO] Opened script: {nuke_file}")
@@ -332,10 +336,18 @@ def process_directory(output_directory, nuke_file, input_directory=None):
     remove_sample_nodes()
     tiff_input_dir = resolve_tiff_input_dir(input_directory)
     print(f"[INFO] TIFF input directory: {tiff_input_dir}")
-    connect_tiffs_by_brightness(tiff_input_dir)
+    connected = connect_tiffs_by_brightness(tiff_input_dir)
+    if not connected:
+        print(
+            f"[ERROR] No input Read nodes were connected to the merge "
+            f"(TIFF input dir: {tiff_input_dir}). Aborting without render."
+        )
+        return False
+    print(f"[INFO] Connected {connected} input Read node(s) to the merge.")
     render_exr_and_png(output_directory)
 
     save_script_without_overwrite(output_directory)
+    return True
 
 
 if __name__ == "__main__":
@@ -347,12 +359,18 @@ if __name__ == "__main__":
         if "OCIO" in k.upper():
             print(f"{k} = {v}")
     current_ocio = os.environ.get("OCIO")
-    if current_ocio is not None:
-        print(f"[INFO] Keeping OCIO environment variable for merge: {current_ocio}")
+    if current_ocio:
+        print(f"[INFO] OCIO env is set; merge will use it: {current_ocio}")
     else:
-        print("[WARNING] OCIO environment variable is not set before merge.")
+        # app.py intentionally strips OCIO before launching the merge so color
+        # management is driven by Nuke's bundled aces_1.2 OCIO config, which
+        # force_ocio_aces_12() selects via the Root knob. This is expected.
+        print("[INFO] OCIO env not set by design; using Nuke's bundled aces_1.2 OCIO config (set via Root knob).")
 
     output_directory = sys.argv[1]
     nuke_file = sys.argv[2]
     input_directory = sys.argv[3] if len(sys.argv) >= 4 else output_directory
-    process_directory(output_directory, nuke_file, input_directory)
+    ok = process_directory(output_directory, nuke_file, input_directory)
+    if not ok:
+        print("[ERROR] Nuke Merge did not produce output (no inputs connected or invalid dirs).")
+        sys.exit(2)
