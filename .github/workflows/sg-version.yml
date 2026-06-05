@@ -3,7 +3,7 @@ name: Update ShotGrid sg_version on tag
 on:
   push:
     tags:
-      - 'v*'
+      - '**'
 
 jobs:
   sg-update:
