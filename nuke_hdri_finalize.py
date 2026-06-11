@@ -175,6 +175,71 @@ def _find_brightest_point(node, coarse_cols=96, coarse_rows=48, refine_radius=96
     return best_x, best_y
 
 
+def _pixel_to_pan_tilt(x, y, width, height):
+    """Equirectangular pixel -> (pan, tilt) degrees. Pan: -180..180 across width, tilt: 90..-90 across height."""
+    lon = (float(x) / float(width)) * 360.0 - 180.0
+    lat = 90.0 - (float(y) / float(height)) * 180.0
+    return lon, lat
+
+
+def _wrap_deg(a):
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def _align_sun_via_spherical(sph, tap_node, tap_w, tap_h, target_lon, target_lat,
+                             start_pan, start_tilt, tol=0.4, max_it=8, probe=4.0):
+    """Closed-loop solve for SphericalTransform1.panTiltRollOutput so the masked sun's
+    brightest pixel lands on the normal panorama's sun. The sun and normal brackets are
+    stitched independently (their yaw origins can differ by up to ~180 deg), so the naive
+    Euler delta is only a first-order guess; we estimate the local Jacobian d(sun)/d(ptr)
+    with two probe renders and Newton-step to the target. Returns (pan, tilt, residual_deg)."""
+
+    def measure(pan, tilt):
+        sph["panTiltRollOutput"].setValue([pan, tilt, 0.0])
+        bx, by = _find_brightest_point(tap_node, coarse_cols=128, coarse_rows=64,
+                                       refine_radius=24, refine_step=2)
+        return _pixel_to_pan_tilt(bx, by, tap_w, tap_h)
+
+    l0 = measure(start_pan, start_tilt)
+    lp = measure(start_pan + probe, start_tilt)
+    lt = measure(start_pan, start_tilt + probe)
+    j11 = _wrap_deg(lp[0] - l0[0]) / probe
+    j21 = (lp[1] - l0[1]) / probe
+    j12 = _wrap_deg(lt[0] - l0[0]) / probe
+    j22 = (lt[1] - l0[1]) / probe
+    det = j11 * j22 - j12 * j21
+    print(f"[INFO] Sun-align Jacobian det={det:.4f} [[{j11:.3f} {j12:.3f}][{j21:.3f} {j22:.3f}]]")
+    p, t = start_pan, start_tilt
+    if abs(det) < 1e-4:
+        sph["panTiltRollOutput"].setValue([p, t, 0.0])
+        print("[WARNING] Sun-align Jacobian near-singular; using first-order estimate")
+        return p, t, None
+
+    best = None
+    for it in range(max_it):
+        clon, clat = measure(p, t)
+        elon = _wrap_deg(target_lon - clon)
+        elat = target_lat - clat
+        emag = max(abs(elon), abs(elat))
+        if best is None or emag < best[0]:
+            best = (emag, p, t)
+        if abs(elon) < tol and abs(elat) < tol:
+            print(f"[INFO] Sun-align converged in {it + 1} step(s); residual=({elon:.2f},{elat:.2f}) deg")
+            return p, t, emag
+        dp = max(-40.0, min(40.0, (j22 * elon - j12 * elat) / det))
+        dt = max(-40.0, min(40.0, (-j21 * elon + j11 * elat) / det))
+        p += dp
+        t += dt
+
+    sph["panTiltRollOutput"].setValue([best[1], best[2], 0.0])
+    print(f"[WARNING] Sun-align did not reach {tol} deg in {max_it} iters; using best residual={best[0]:.2f} deg")
+    return best[1], best[2], best[0]
+
+
 def _derive_output_dir(normal_exr):
     normal_path = Path(normal_exr)
     base_dir = normal_path.parent
@@ -272,8 +337,48 @@ def main():
 
     _set_knob("Crop1", "box", [0.0, 0.0, float(width), float(height)])
 
+    # Transform1 = mask (radial) placement: drop the radial disc on the sun in the *sun*
+    # bracket. A Nuke Transform pivots scale around 'center', so a disc authored at the
+    # format centre lands at (translate + center). Offset translate by the centre so the
+    # disc sits ON the sun, otherwise the stencil masks the sun out and the merge is black.
+    sun_w = int(read_sun.width())
+    sun_h = int(read_sun.height())
     sun_x, sun_y = _find_brightest_point(read_sun)
-    _set_xy_knob("Transform1", "translate", sun_x, sun_y)
+    t1 = nuke.toNode("Transform1")
+    cx = t1["center"].value(0) if t1 and t1.knob("center") else 0.0
+    cy = t1["center"].value(1) if t1 and t1.knob("center") else 0.0
+    _set_xy_knob("Transform1", "translate", sun_x - cx, sun_y - cy)
+    print(f"[INFO] Sun radial (mask) on sun at ({sun_x:.1f},{sun_y:.1f}); "
+          f"Transform1.translate=({sun_x - cx:.1f},{sun_y - cy:.1f}) center=({cx:.1f},{cy:.1f})")
+
+    sph = nuke.toNode("SphericalTransform1")
+    if sph and sph.knob("panTiltRollOutput"):
+        norm_x, norm_y = _find_brightest_point(read_normal)
+        sun_lon, sun_lat = _pixel_to_pan_tilt(sun_x, sun_y, sun_w, sun_h)
+        norm_lon, norm_lat = _pixel_to_pan_tilt(norm_x, norm_y, width, height)
+        start_pan = sun_lon - norm_lon
+        start_tilt = sun_lat - norm_lat
+        sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])  # first-order fallback
+        print(f"[INFO] Normal-bracket sun at ({norm_x:.1f},{norm_y:.1f}); "
+              f"sun=({sun_lon:.2f},{sun_lat:.2f}) normal=({norm_lon:.2f},{norm_lat:.2f}) deg")
+        tap_w, tap_h = 1024, 512
+        tap = nuke.nodes.Reformat(inputs=[nuke.toNode("Crop1")])
+        tap["type"].setValue("to box")
+        tap["box_width"].setValue(tap_w)
+        tap["box_height"].setValue(tap_h)
+        tap["box_fixed"].setValue(True)
+        try:
+            pan, tilt, _resid = _align_sun_via_spherical(
+                sph, tap, tap_w, tap_h, norm_lon, norm_lat, start_pan, start_tilt)
+            print(f"[INFO] SphericalTransform1.panTiltRollOutput solved: pan={pan:.3f} tilt={tilt:.3f} roll=0")
+        except Exception as exc:
+            sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])
+            print(f"[WARNING] Sun-align solve failed ({exc}); using first-order estimate "
+                  f"pan={start_pan:.3f} tilt={start_tilt:.3f}")
+        finally:
+            nuke.delete(tap)
+    else:
+        print("[WARNING] SphericalTransform1.panTiltRollOutput not found; template sun reprojection left as-is")
 
     write_nodes = _configure_write_nodes(output_dir, output_stem)
 
