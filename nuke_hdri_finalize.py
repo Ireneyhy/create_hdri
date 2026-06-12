@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import math
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import nuke
@@ -182,6 +184,33 @@ def _pixel_to_pan_tilt(x, y, width, height):
     return lon, lat
 
 
+def _oiio_sun_lonlat(exr_path):
+    """Brightest-pixel (lon, lat, Lmax) of an equirect EXR, top-down image coords.
+
+    OIIO scans every pixel in C, so it reliably finds the small reprojected sun disc that a
+    sparse node sampler would step over, and it needs no detection blur (which would bias the
+    peak on a spherical-reprojection-sheared disc). EXR pixels are top-down, so the standard
+    lat = 90 - y/h*180 mapping is correct here (unlike Nuke node sampling, which is bottom-up)."""
+    import OpenImageIO as oiio
+    import numpy as np
+
+    buf = oiio.ImageBuf(exr_path)
+    if buf.has_error:
+        raise RuntimeError(f"OIIO could not read {exr_path}: {buf.geterror()}")
+    spec = buf.spec()
+    w, h, nch = spec.width, spec.height, spec.nchannels
+    arr = np.array(buf.get_pixels(oiio.FLOAT)).reshape(h, w, nch)
+    if nch >= 3:
+        lum = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    else:
+        lum = arr[..., 0]
+    idx = int(np.argmax(lum))
+    by, bx = divmod(idx, w)
+    lon = (bx / float(w)) * 360.0 - 180.0
+    lat = 90.0 - (by / float(h)) * 180.0
+    return lon, lat, float(lum.flat[idx])
+
+
 def _wrap_deg(a):
     while a > 180.0:
         a -= 360.0
@@ -190,19 +219,14 @@ def _wrap_deg(a):
     return a
 
 
-def _align_sun_via_spherical(sph, tap_node, tap_w, tap_h, target_lon, target_lat,
-                             start_pan, start_tilt, tol=0.4, max_it=8, probe=4.0):
-    """Closed-loop solve for SphericalTransform1.panTiltRollOutput so the masked sun's
-    brightest pixel lands on the normal panorama's sun. The sun and normal brackets are
-    stitched independently (their yaw origins can differ by up to ~180 deg), so the naive
-    Euler delta is only a first-order guess; we estimate the local Jacobian d(sun)/d(ptr)
-    with two probe renders and Newton-step to the target. Returns (pan, tilt, residual_deg)."""
-
-    def measure(pan, tilt):
-        sph["panTiltRollOutput"].setValue([pan, tilt, 0.0])
-        bx, by = _find_brightest_point(tap_node, coarse_cols=128, coarse_rows=64,
-                                       refine_radius=24, refine_step=2)
-        return _pixel_to_pan_tilt(bx, by, tap_w, tap_h)
+def _align_sun_via_spherical(sph, measure, target_lon, target_lat,
+                             start_pan, start_tilt, tol=0.4, max_it=10, probe=4.0):
+    """Closed-loop solve for SphericalTransform1.panTiltRollOutput so the reprojected sun
+    lands on the normal panorama's sun. The sun and normal brackets are stitched
+    independently (their yaw origins can differ by up to ~180 deg), so the naive Euler delta
+    is only a first-order guess; we estimate the local Jacobian d(sun)/d(ptr) with two probe
+    renders and Newton-step to the target. `measure(pan, tilt)` sets panTiltRollOutput and
+    returns the reprojected sun's (lon, lat) in degrees. Returns (pan, tilt, residual_deg)."""
 
     l0 = measure(start_pan, start_tilt)
     lp = measure(start_pan + probe, start_tilt)
@@ -353,30 +377,72 @@ def main():
 
     sph = nuke.toNode("SphericalTransform1")
     if sph and sph.knob("panTiltRollOutput"):
-        norm_x, norm_y = _find_brightest_point(read_normal)
-        sun_lon, sun_lat = _pixel_to_pan_tilt(sun_x, sun_y, sun_w, sun_h)
-        norm_lon, norm_lat = _pixel_to_pan_tilt(norm_x, norm_y, width, height)
-        start_pan = sun_lon - norm_lon
-        start_tilt = sun_lat - norm_lat
-        sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])  # first-order fallback
-        print(f"[INFO] Normal-bracket sun at ({norm_x:.1f},{norm_y:.1f}); "
-              f"sun=({sun_lon:.2f},{sun_lat:.2f}) normal=({norm_lon:.2f},{norm_lat:.2f}) deg")
-        tap_w, tap_h = 1024, 512
-        tap = nuke.nodes.Reformat(inputs=[nuke.toNode("Crop1")])
-        tap["type"].setValue("to box")
-        tap["box_width"].setValue(tap_w)
-        tap["box_height"].setValue(tap_h)
-        tap["box_fixed"].setValue(True)
+        # Render targets to small equirect EXRs and locate the sun with OIIO (scans every
+        # pixel: finds the tiny reprojected disc reliably, no detection-blur bias). The SUN
+        # BRANCH (SphericalTransform1 output, before Merge2) holds only the reprojected graded
+        # sun, so the loop can never lock onto the normal bracket's own clipped sun. All
+        # positions are OIIO top-down, so the solver works in one consistent frame.
+        tmpdir = tempfile.mkdtemp(prefix="hdri_sunalign_")
+        tap_w, tap_h = 2048, 1024
+
+        def _mk_render(src_node):
+            rf = nuke.nodes.Reformat(inputs=[src_node])
+            rf["type"].setValue("to box")
+            rf["box_width"].setValue(tap_w)
+            rf["box_height"].setValue(tap_h)
+            rf["box_fixed"].setValue(True)
+            wr = nuke.nodes.Write(inputs=[rf])
+            wr["file_type"].setValue("exr")
+            wr["datatype"].setValue("32 bit float")
+            wr["create_directories"].setValue(True)
+            _set_node_colorspace(wr)
+            return rf, wr
+
+        # The sun branch (sph) keeps the *sun* bracket's format (e.g. 17004x8502), but the
+        # final merge is reformatted to Crop1's box (the normal bracket's size). Scaling those
+        # different widths to a 2:1 box shifts longitude by ~the width ratio, so crop the sun
+        # branch to Crop1's geometry first or the solve lands the sun a few degrees off.
+        sun_crop = nuke.nodes.Crop(inputs=[sph])
+        sun_crop["box"].setValue([0.0, 0.0, float(width), float(height)])
+        sun_crop["crop"].setValue(False)
+        norm_rf, norm_wr = _mk_render(read_normal)
+        sun_rf, sun_wr = _mk_render(sun_crop)
+        norm_path = os.path.join(tmpdir, "norm.exr")
+        sun_path = os.path.join(tmpdir, "sun.exr")
+        norm_wr["file"].setValue(norm_path)
+        sun_wr["file"].setValue(sun_path)
+
+        # Target: the normal panorama's sun, measured the same way as the loop.
+        nuke.execute(norm_wr.name(), 1, 1)
+        target_lon, target_lat, target_lmax = _oiio_sun_lonlat(norm_path)
+
+        def measure(pan, tilt):
+            sph["panTiltRollOutput"].setValue([pan, tilt, 0.0])
+            nuke.execute(sun_wr.name(), 1, 1)
+            lon, lat, _lmax = _oiio_sun_lonlat(sun_path)
+            return lon, lat
+
+        # Naive first-order seed (also the fallback). Sun pixel is Nuke bottom-up, so flip y
+        # to top-down to match the OIIO frame; Newton corrects the residual.
+        sun_lon_td = (sun_x / float(sun_w)) * 360.0 - 180.0
+        sun_lat_td = (sun_y / float(sun_h)) * 180.0 - 90.0
+        start_pan = _wrap_deg(target_lon - sun_lon_td)
+        start_tilt = target_lat - sun_lat_td
+        sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])  # fallback
+        print(f"[INFO] Target (normal) sun=({target_lon:.2f},{target_lat:.2f}) Lmax={target_lmax:.4g}; "
+              f"sun native~=({sun_lon_td:.2f},{sun_lat_td:.2f}); seed ptr=({start_pan:.2f},{start_tilt:.2f})")
         try:
             pan, tilt, _resid = _align_sun_via_spherical(
-                sph, tap, tap_w, tap_h, norm_lon, norm_lat, start_pan, start_tilt)
+                sph, measure, target_lon, target_lat, start_pan, start_tilt)
             print(f"[INFO] SphericalTransform1.panTiltRollOutput solved: pan={pan:.3f} tilt={tilt:.3f} roll=0")
         except Exception as exc:
             sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])
             print(f"[WARNING] Sun-align solve failed ({exc}); using first-order estimate "
                   f"pan={start_pan:.3f} tilt={start_tilt:.3f}")
         finally:
-            nuke.delete(tap)
+            for _n in (sun_wr, sun_rf, norm_wr, norm_rf, sun_crop):
+                nuke.delete(_n)
+            shutil.rmtree(tmpdir, ignore_errors=True)
     else:
         print("[WARNING] SphericalTransform1.panTiltRollOutput not found; template sun reprojection left as-is")
 
