@@ -4,9 +4,13 @@ PySide UI for the HDRI tool - Compatible with both PySide2 and PySide6
 """
 import sys
 import os
+# Enable OpenCV's OpenEXR codec (off by default) BEFORE cv2 is imported anywhere, so chart
+# angle-matching can read ACEScg EXRs directly when the developed source preview is gone.
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -51,9 +55,11 @@ from create_hdri_core import (
     run_exiftool, run_ptgui_stitch, build_output_basename,
     read_source_exposure_metadata, tag_exr_acescg_chromaticities,
     tag_tiff_acescg_icc, no_window_kwargs,
+    new_run_id, set_log_run_id, canonical_raw_stem,
 )
 from create_hdri_darktable import process_with_darktable
 import logging
+import time
 
 
 # Stable, reusable caches beside the RAW files (siblings of create_hdri_exported*) so
@@ -225,6 +231,7 @@ class WorkerThread(QThread):
         chj2_mode=False,
         cache_mode=True,
         delete_cache_after=False,
+        dxo_input_mode=False,
         *,
         final_normal_exr=None,
         final_sun_exr=None,
@@ -238,6 +245,8 @@ class WorkerThread(QThread):
         idt_output_bit_depth="16",
         sun_merge_mode=False,
         nuke_merge_ocio_path=None,
+        manual_stitch_bracket_dir=None,
+        manual_stitch_chart_dir=None,
     ):
         super().__init__()
         self.config = config
@@ -265,6 +274,7 @@ class WorkerThread(QThread):
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self.cache_mode = bool(cache_mode)
         self.delete_cache_after = bool(delete_cache_after)
+        self.dxo_input_mode = bool(dxo_input_mode)
         self.final_normal_exr = Path(final_normal_exr) if final_normal_exr else None
         self.final_sun_exr = Path(final_sun_exr) if final_sun_exr else None
         self.final_template_path = Path(final_template_path) if final_template_path else None
@@ -277,6 +287,11 @@ class WorkerThread(QThread):
         self.idt_output_bit_depth = self._normalize_idt_bit_depth(idt_output_bit_depth, self.idt_output_format)
         self.sun_merge_mode = bool(sun_merge_mode)
         self.nuke_merge_ocio_path = Path(nuke_merge_ocio_path) if nuke_merge_ocio_path else None
+        self.manual_stitch_bracket_dir = Path(manual_stitch_bracket_dir) if manual_stitch_bracket_dir else None
+        self.manual_stitch_chart_dir = Path(manual_stitch_chart_dir) if manual_stitch_chart_dir else None
+        self._manual_output_dir = None
+        self._manual_staged_root = None
+        self._manual_stitch_camera = None
         self._abort = False
         self._template_warning_shown = False
         self._darktable_unc_warning_shown = False
@@ -889,15 +904,31 @@ class WorkerThread(QThread):
                 return candidate
         return None
 
+    def _exr_to_match_gray(self, exr_path):
+        """Grayscale 8-bit preview from an ACEScg EXR for ORB chart-angle matching, used
+        when no developed source preview survives (e.g. DEV manual stitch of IDT EXRs whose
+        TIFFs were deleted). Tonemaps the linear data so mid/shadow structure is visible."""
+        exr_path = Path(exr_path)
+        if exr_path.suffix.lower() != ".exr" or not exr_path.is_file():
+            return None
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return None
+        img = cv2.imread(str(exr_path), cv2.IMREAD_UNCHANGED)
+        if img is None or img.ndim < 3:
+            return None
+        b, g, r = img[..., 0], img[..., 1], img[..., 2]
+        lum = np.clip(0.0722 * b + 0.7152 * g + 0.2126 * r, 0.0, None)
+        tm = lum / (lum + 0.18)  # Reinhard-ish, then display gamma
+        tm = np.power(np.clip(tm, 0.0, 1.0), 1.0 / 2.2)
+        return (tm * 255.0).astype(np.uint8)
+
     def _load_chart_match_image(self, image_path, source_hint=None):
         cache_key = f"{Path(image_path)}|{Path(source_hint) if source_hint else ''}"
         if cache_key in self._chart_match_image_cache:
             return self._chart_match_image_cache[cache_key]
-
-        preview_path = self._resolve_chart_match_image_path(image_path, source_hint=source_hint)
-        if not preview_path:
-            self._chart_match_image_cache[cache_key] = None
-            return None
 
         try:
             import cv2
@@ -905,7 +936,13 @@ class WorkerThread(QThread):
             self._chart_match_image_cache[cache_key] = None
             return None
 
-        image = cv2.imread(str(preview_path), cv2.IMREAD_GRAYSCALE)
+        preview_path = self._resolve_chart_match_image_path(image_path, source_hint=source_hint)
+        image = cv2.imread(str(preview_path), cv2.IMREAD_GRAYSCALE) if preview_path else None
+        if image is None:
+            # No developed preview survived: render the match image from the EXR itself.
+            image = self._exr_to_match_gray(image_path)
+            if image is None and source_hint:
+                image = self._exr_to_match_gray(source_hint)
         if image is None:
             self._chart_match_image_cache[cache_key] = None
             return None
@@ -1218,10 +1255,74 @@ class WorkerThread(QThread):
         self._source_exposure_cache[key] = values
         return values
 
+    def _read_exr_embedded_source(self, exr_path):
+        """Authoritative source lookup: the EXR header records where its pixels came
+        from. Nuke (Step1/Step2 IDT) writes `nuke/input/filename` pointing at the
+        developed TIFF/RAW, which still carries the camera Make/Model EXIF. This
+        survives custom folder names and sibling-dir layouts that the stem-matching
+        heuristics below cannot guess. Returns the source Path if it still exists.
+
+        Read via the bundled exiftool (config.exiftool, an absolute path) rather than
+        oiiotool: the launcher restricts PATH, so a bare `shutil.which('oiiotool')`
+        resolves at the dev shell but returns None under K_AppLauncher."""
+        try:
+            out = subprocess.check_output(
+                [str(self.config.exiftool), "-s", "-s", "-s", "-NukeInputFilename", str(exr_path)],
+                text=True, encoding="utf-8", errors="replace", **no_window_kwargs(),
+            )
+        except Exception:
+            return None
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if not lines:
+            return None
+        candidate = Path(lines[0])
+        return candidate if candidate.is_file() else None
+
+    def _read_exr_embedded_exposure(self, exr_path):
+        """Exposure metadata from a Nuke EXR's embedded nuke/exif (Step1/Step2 carry it).
+        Used when the original source file is gone (e.g. DEV manual stitch of IDT EXRs whose
+        developed TIFFs were deleted). Mirrors read_source_exposure_metadata's dict shape so
+        it can drop straight into PTGui injection."""
+        import json as _json
+        try:
+            out = subprocess.check_output(
+                [str(self.config.exiftool), "-j", "-n",
+                 "-NukeExif2ExposureTime", "-NukeExif2FNumber",
+                 "-NukeExif2ISOSpeedRatings", "-NukeExif2ExposureBiasValue",
+                 str(exr_path)],
+                text=True, encoding="utf-8", errors="replace", **no_window_kwargs(),
+            )
+        except Exception:
+            return {}
+        rows = _json.loads(out) if out.strip() else []
+        if not rows:
+            return {}
+        r = rows[0]
+
+        def _num(v):
+            if v is None:
+                return None
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        vals = {
+            "aperture": _num(r.get("NukeExif2FNumber")),
+            "exposuretime": _num(r.get("NukeExif2ExposureTime")),
+            "iso": _num(r.get("NukeExif2ISOSpeedRatings")),
+            "exposurebias": _num(r.get("NukeExif2ExposureBiasValue")),
+        }
+        return {k: v for k, v in vals.items() if v is not None}
+
     def _find_exposure_source_for_exr(self, exr_path):
         """Best-effort source file lookup for Step3-direct EXR input."""
         exr_path = Path(exr_path)
         lower_name = exr_path.name.lower()
+
+        embedded = self._read_exr_embedded_source(exr_path)
+        if embedded:
+            return embedded
 
         base = exr_path.stem
         acescg_match = re.match(r"^(.*)_acescg(?:_\d+bit)?$", exr_path.stem, re.IGNORECASE)
@@ -1280,6 +1381,101 @@ class WorkerThread(QThread):
             if candidate.is_file():
                 return candidate
         return None
+
+    def _stage_manual_stitch_inputs(self):
+        """DEV manual Step3 staging. Symlinks the two given IDT-applied EXR folders
+        (normal bracket + chart bracket) into a convention-correct layout:
+
+            <bracket_parent>/_manual_stitch_<ts>/manual_bracket/step2_exr_nuke/*.exr
+            <bracket_parent>/_manual_stitch_<ts>/manual_chart/step2_exr_nuke/*.exr
+
+        so the standard direct-Step3 path recognises footage kinds, pairs chart->bracket,
+        and stitches with full accuracy. EXR names already match the ACEScg regex, and
+        camera/exposure come from each EXR's embedded source. Returns the staging root."""
+        import time
+
+        bracket_dir = self.manual_stitch_bracket_dir
+        chart_dir = self.manual_stitch_chart_dir
+        if not bracket_dir.is_dir():
+            raise RuntimeError(f"Manual bracket フォルダがありません: {bracket_dir}")
+        if not chart_dir.is_dir():
+            raise RuntimeError(f"Manual chart フォルダがありません: {chart_dir}")
+
+        b_exrs = sorted(p for p in bracket_dir.glob("*.exr") if self._is_acescg_output_name(p.name))
+        c_exrs = sorted(p for p in chart_dir.glob("*.exr") if self._is_acescg_output_name(p.name))
+        if not b_exrs:
+            raise RuntimeError(f"Manual bracket フォルダに ACEScg EXR がありません: {bracket_dir}")
+        if not c_exrs:
+            raise RuntimeError(f"Manual chart フォルダに ACEScg EXR がありません: {chart_dir}")
+
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        # Stage on local disk: the project NAS is CIFS and rejects symlinks (Errno 95).
+        # Symlinks here just let Step3 read the real EXRs in place (no multi-GB copy); the
+        # small stitched outputs are copied back next to the bracket afterward.
+        staged_root = Path(tempfile.mkdtemp(prefix=f"hdri_manual_stitch_{ts}_"))
+        # Fixed footage stems (same base) so bracket/chart pair keys match exactly.
+        b_stage = staged_root / "manual_bracket" / "step2_exr_nuke"
+        c_stage = staged_root / "manual_chart" / "step2_exr_nuke"
+        b_stage.mkdir(parents=True, exist_ok=True)
+        c_stage.mkdir(parents=True, exist_ok=True)
+        for src in b_exrs:
+            (b_stage / src.name).symlink_to(src.resolve())
+        for src in c_exrs:
+            (c_stage / src.name).symlink_to(src.resolve())
+
+        # Camera Model is never in the EXR header (Nuke drops IFD0); recover it from any
+        # input whose developed source still exists, else assume X-E5 (the user explicitly
+        # provided X-E5 footage). This keeps the chart from being dropped by the CHJ2 filter
+        # when its source TIFFs were deleted.
+        forced = None
+        for src in b_exrs + c_exrs:
+            es = self._read_exr_embedded_source(src)
+            if es:
+                forced = self._detect_camera_model(es)
+                if forced:
+                    break
+        self._manual_stitch_camera = forced or "X-E5"
+        self.safe_emit(self.progress_update, f"  camera (forced for staged inputs): {self._manual_stitch_camera}")
+
+        # Final stitched outputs land here, next to the bracket folder (user's choice).
+        self._manual_output_dir = bracket_dir.parent / f"_manual_stitch_{ts}"
+
+        self.safe_emit(self.progress_update, "DEV manual stitch: 2フォルダをステージング")
+        self.safe_emit(self.progress_update, f"  bracket: {len(b_exrs)} EXR  <- {bracket_dir}")
+        self.safe_emit(self.progress_update, f"  chart:   {len(c_exrs)} EXR  <- {chart_dir}")
+        self.safe_emit(self.progress_update, f"  staging (local): {staged_root}")
+        self.safe_emit(self.progress_update, f"  outputs -> {self._manual_output_dir}")
+        return staged_root
+
+    def _collect_manual_stitch_outputs(self, staged_root):
+        """Copy the stitched panorama/chart outputs from local staging back to the NAS
+        folder next to the bracket, and remove the local staging tree. Returns the list
+        of copied destination paths."""
+        target = getattr(self, "_manual_output_dir", None)
+        copied = []
+        if target and staged_root and Path(staged_root).is_dir():
+            target = Path(target)
+            target.mkdir(parents=True, exist_ok=True)
+            for src in sorted(Path(staged_root).rglob("*")):
+                # Only the stitch OUTPUTS live under a step3_* dir; the staged input EXRs
+                # sit under step2_exr_nuke and must not be copied back.
+                if (src.is_file()
+                        and src.parent.name.lower().startswith("step3")
+                        and src.suffix.lower() in (".exr", ".jpg", ".pts")):
+                    # Flatten as <footage>__<name> so bracket/chart outputs don't collide.
+                    footage = "bracket" if "manual_bracket" in src.parts else (
+                        "chart" if "manual_chart" in src.parts else "out")
+                    dst = target / f"{footage}__{src.name}"
+                    try:
+                        shutil.copy2(src, dst)
+                        copied.append(dst)
+                    except Exception as exc:
+                        self.safe_emit(self.progress_update, f"[WARNING] 出力コピー失敗 {src.name}: {exc}")
+        try:
+            shutil.rmtree(staged_root, ignore_errors=True)
+        except Exception:
+            pass
+        return copied
 
     def _resolve_idt_tool(self):
         nuke_exe = None
@@ -1458,6 +1654,7 @@ class WorkerThread(QThread):
         else:
             self.progress_update.emit(f"  Final comp stem: {output_stem}")
         self.progress_update.emit(f"  cmd: {' '.join(cmd)}")
+        logging.info(f"Final comp cmd: {' '.join(cmd)}")
         try:
             proc = subprocess.run(
                 cmd,
@@ -1470,21 +1667,32 @@ class WorkerThread(QThread):
             )
         except Exception as e:
             self.progress_update.emit(f"  Final comp 実行例外: {e}")
+            logging.error(f"Final comp 実行例外 (normal={normal_exr}): {e}")
             return False, "Final comp 実行例外"
 
+        failed = proc.returncode != 0
         for label, text_value in (("stdout", proc.stdout), ("stderr", proc.stderr)):
             if not text_value:
                 continue
             lines = [ln for ln in str(text_value).splitlines() if ln.strip()]
             if not lines:
                 continue
-            self.progress_update.emit(f"  {label} (last {min(20, len(lines))} lines):")
-            for ln in lines[-20:]:
+            tail = lines[-20:]
+            self.progress_update.emit(f"  {label} (last {len(tail)} lines):")
+            for ln in tail:
                 self.progress_update.emit(f"    {ln}")
+            # On failure, persist the Nuke output to the file log too — otherwise
+            # the cause is lost when the (often unattended) GUI window closes,
+            # which is exactly what made the 2026-06-13 Step4 failure opaque.
+            if failed:
+                logging.error(f"Final comp {label} (last {len(tail)} lines) for {normal_exr}:")
+                for ln in tail:
+                    logging.error(f"    {ln}")
 
-        if proc.returncode != 0:
+        if failed:
             detail = f"Final comp プロセスが異常終了しました (exit={proc.returncode})"
             self.progress_update.emit(f"  {detail}")
+            logging.error(f"{detail} | normal={normal_exr} | sun={sun_exr}")
             return False, detail
 
         return True, ""
@@ -1579,7 +1787,7 @@ class WorkerThread(QThread):
         return True, "", output_dir
 
     def _find_existing_tiff(self, raw_path):
-        parent_dir = raw_path.parent
+        parent_dir = self._develop_anchor_dir(raw_path)
         base_name = "create_hdri_exported"
         export_dirs = [
             p for p in parent_dir.iterdir()
@@ -1599,9 +1807,12 @@ class WorkerThread(QThread):
         for export_dir in export_dirs:
             step1_dir = self._get_step1_export_dir(export_dir)
             search_dirs = [step1_dir, export_dir]
+            canon = canonical_raw_stem(raw_path)
             candidates = [
                 f"{base}.tiff",
                 f"{base}.tif",
+                f"{canon}.tiff",
+                f"{canon}.tif",
                 f"{raw_path.stem}.tiff",
                 f"{raw_path.stem}.tif",
             ]
@@ -1611,6 +1822,46 @@ class WorkerThread(QThread):
                     if candidate.is_file():
                         return candidate, export_dir
         return None, export_dirs[0]
+
+    def _develop_anchor_dir(self, raw_path):
+        """Folder to anchor the developed EXPORT output to for this RAW.
+
+        Normally the RAW's own folder. In DxO mode the input DNGs typically sit
+        in a subfolder of the shot (e.g. shot/<dxo_export>/DSCF*.dng), but the
+        create_hdri_exported output (and its step3_ptgui panorama) must land in
+        the shot folder itself — the folder that holds the native RAFs — so the
+        canonical structure Step4 pairing and Hdris placement rely on is kept,
+        instead of being buried one level deep inside the DNG subfolder.
+
+        Resolves to the nearest ancestor (bounded by the selected input dir)
+        that actually contains native RAF/ARW; falls back to the RAW's own
+        folder if none is found (e.g. a pure-DNG delivery). Cached per folder.
+        """
+        raw_path = Path(raw_path)
+        own = raw_path.parent
+        if not self.dxo_input_mode:
+            return own
+        cache = self.__dict__.setdefault("_anchor_dir_cache", {})
+        if own in cache:
+            return cache[own]
+        try:
+            root = Path(self.dng_dir).resolve()
+        except Exception:
+            root = None
+        anchor = own
+        p = own
+        for _ in range(8):  # bounded upward walk
+            try:
+                if any(c.is_file() and c.suffix.lower() in (".raf", ".arw") for c in p.iterdir()):
+                    anchor = p
+                    break
+            except OSError:
+                pass
+            if (root is not None and p.resolve() == root) or p.parent == p:
+                break
+            p = p.parent
+        cache[own] = anchor
+        return anchor
 
     def _prepare_export_dir(self, directory):
         base_dir = directory / "create_hdri_exported"
@@ -1629,18 +1880,33 @@ class WorkerThread(QThread):
     def _get_step1_export_dir(self, export_dir):
         return Path(export_dir) / "step1_tiff"
 
+    def _cache_dirname(self, base):
+        """Cache dir name for the active develop source.
+
+        DxO-developed and RAF-developed frames share the same canonical stem
+        (e.g. DSCF2764.tiff), so without separation a DxO run and a later RAF run
+        (or vice versa) would read each other's cached pixels for the same name.
+        Give DxO caches a distinct '<base>_dxo' folder so the two never collide.
+        """
+        return base + ("_dxo" if self.dxo_input_mode else "")
+
     def _get_step1_cache_dir(self, raw_path):
-        """Stable Step1 cache dir beside the RAW files, reused across runs."""
-        return Path(raw_path).parent / STEP1_CACHE_DIRNAME
+        """Stable Step1 cache dir, reused across runs. Anchored to the shot folder
+        (same as the export dir) so DxO caches don't end up buried in the DNG
+        subfolder; the '_dxo' suffix keeps them from colliding with RAF caches."""
+        return self._develop_anchor_dir(raw_path) / self._cache_dirname(STEP1_CACHE_DIRNAME)
 
     @staticmethod
     def _is_step1_cache_path(path):
-        return STEP1_CACHE_DIRNAME in Path(path).parts
+        return any(p.startswith(STEP1_CACHE_DIRNAME) for p in Path(path).parts)
 
     @staticmethod
     def _is_cache_path(path):
         parts = Path(path).parts
-        return STEP1_CACHE_DIRNAME in parts or STEP2_CACHE_DIRNAME in parts
+        return any(
+            p.startswith(STEP1_CACHE_DIRNAME) or p.startswith(STEP2_CACHE_DIRNAME)
+            for p in parts
+        )
 
     @staticmethod
     def _is_stitched_output_path(path):
@@ -1663,9 +1929,29 @@ class WorkerThread(QThread):
     def _is_acescg_output_name(name):
         return bool(_ACESCG_OUTPUT_RE.search(str(name or "")))
 
+    @staticmethod
+    def _read_ocio_config_name(path):
+        """Best-effort read of an OCIO config's `name:` field (encodes the version,
+        e.g. fn-nuke_kassen-config-v1.5.0_aces-v2.0...). Returns None if unreadable."""
+        try:
+            if not path or not Path(path).is_file():
+                return None
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for _ in range(80):
+                    line = fh.readline()
+                    if not line:
+                        break
+                    m = re.match(r"\s*name\s*:\s*(\S.*?)\s*$", line)
+                    if m:
+                        return m.group(1)
+        except OSError:
+            return None
+        return None
+
     def _get_step2_cache_dir(self, raw_path):
-        """Stable Step2 (IDT ACEScg) cache dir beside the RAW files, reused across runs."""
-        return Path(raw_path).parent / STEP2_CACHE_DIRNAME
+        """Stable Step2 (IDT ACEScg) cache dir, reused across runs. Anchored to the
+        shot folder (same as the export dir); '_dxo' suffix avoids RAF collisions."""
+        return self._develop_anchor_dir(raw_path) / self._cache_dirname(STEP2_CACHE_DIRNAME)
 
     def _idt_output_basename(self, stem, output_format, output_bit_depth):
         """Step2 output filename, encoding format + bit depth: <stem>_ACEScg_<NN>bit.<ext>."""
@@ -1677,15 +1963,21 @@ class WorkerThread(QThread):
 
         The filename encodes format + bit depth, so a cache hit only occurs when both
         match. Valid when the cached file exists, is non-empty, and is at least as new
-        as its Step1 TIFF source.
+        as BOTH its Step1 TIFF source AND the OCIO/IDT config — so swapping the OCIO
+        config (e.g. the v1.4.0beta -> v1.5.0 ACES2.0 migration) invalidates every
+        Step2 cache instead of silently reusing IDT output from the old config.
         """
         cache = self._get_step2_cache_dir(raw_path) / self._idt_output_basename(
-            Path(raw_path).stem, output_format, output_bit_depth
+            canonical_raw_stem(raw_path), output_format, output_bit_depth
         )
         try:
             src = Path(source_tiff) if source_tiff else None
             src_mtime = src.stat().st_mtime if src and src.is_file() else 0.0
-            if cache.is_file() and cache.stat().st_size > 0 and cache.stat().st_mtime >= src_mtime:
+            ocio_mtime = 0.0
+            if self.idt_ocio_config_path and self.idt_ocio_config_path.is_file():
+                ocio_mtime = self.idt_ocio_config_path.stat().st_mtime
+            min_valid = max(src_mtime, ocio_mtime)
+            if cache.is_file() and cache.stat().st_size > 0 and cache.stat().st_mtime >= min_valid:
                 return cache
         except OSError:
             return None
@@ -1818,7 +2110,11 @@ class WorkerThread(QThread):
         removed = 0
         seen = set()
         for source_dir in source_dirs:
-            for name in (STEP1_CACHE_DIRNAME, STEP2_CACHE_DIRNAME):
+            # Remove both native ('<base>') and DxO ('<base>_dxo') cache variants.
+            for name in (
+                STEP1_CACHE_DIRNAME, STEP1_CACHE_DIRNAME + "_dxo",
+                STEP2_CACHE_DIRNAME, STEP2_CACHE_DIRNAME + "_dxo",
+            ):
                 cache_dir = Path(source_dir) / name
                 if cache_dir in seen:
                     continue
@@ -2229,6 +2525,7 @@ class WorkerThread(QThread):
                 ok, detail, output_dir = self._run_final_panorama_export(normal_exr, output_dir)
             if ok:
                 composed_count += 1
+                logging.info(f"Step4 shot COMPOSED: {key} -> {self._compact_report_path(output_dir)}")
                 dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr)
                 report_entries.append({
                     "pair_key": key,
@@ -2245,6 +2542,7 @@ class WorkerThread(QThread):
                 })
             else:
                 failed_count += 1
+                logging.error(f"Step4 shot FAILED: {key} | {detail}")
                 dev_report_dir = self._dev_report_dir_for_paths(normal_exr, sun_exr)
                 report_entries.append({
                     "pair_key": key,
@@ -2337,10 +2635,35 @@ class WorkerThread(QThread):
                 self.safe_emit(self.finished, True, f"Step 4 完了\n出力: {output_dir}")
                 return
 
+            # DEV manual Step3: two explicit EXR folders (bracket + chart) whose names don't
+            # follow the _bracket/_chart convention. Stage them into a convention-correct
+            # symlink layout so the standard direct-Step3 pairing + stitch run unchanged.
+            if self.manual_stitch_bracket_dir and self.manual_stitch_chart_dir:
+                staged_root = self._stage_manual_stitch_inputs()
+                self._manual_staged_root = staged_root
+                self.dng_dir = staged_root
+                self.run_step1 = False
+                self.run_step2 = False
+                self.run_step3 = True
+                self.idt_mode = False
+
             # Scan input files from the shared input folder
             self.safe_emit(self.progress_update, f"入力フォルダ: {self.dng_dir}")
             self._check_abort()
-            raw_exts = {".dng", ".raf", ".arw"}
+            # Input extension selection:
+            # - DxO mode ON  -> develop only DxO linear DNGs (ignore .raf/.arw).
+            # - CHJ2 + DxO OFF -> develop only native RAF/ARW; in CHJ2 the only DNGs
+            #   are DxO output, so excluding .dng here prevents a parent-folder batch
+            #   from double-developing both the RAF and its DxO DNG.
+            # - other shows (COMMON/None) -> unchanged; .dng kept (THETA Z1 raw input).
+            if self.dxo_input_mode:
+                raw_exts = {".dng"}
+                self.safe_emit(self.progress_update, "DxO mode: .dng のみを現像対象にします（.raf/.arw を無視）")
+            elif self.chj2_mode:
+                raw_exts = {".raf", ".arw"}
+                self.safe_emit(self.progress_update, "CHJ2 (DxO mode off): RAF/ARW のみを現像対象にします（.dng は DxO 出力のため無視）")
+            else:
+                raw_exts = {".dng", ".raf", ".arw"}
             raw_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in raw_exts and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
             tiff_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
             exr_files = [f for f in self.dng_dir.rglob("*") if f.suffix.lower() == ".exr" and not self._is_cache_path(f) and not self._is_stitched_output_path(f)]
@@ -2400,8 +2723,17 @@ class WorkerThread(QThread):
                 )
                 for image_path in step1_inputs:
                     direct_step3_step1_inputs.setdefault(image_path.parent, []).append(image_path)
+                # Only genuine THETA Z1 raw DNGs go to the Step3-only direct-to-PTGui
+                # path. Filter by camera model so X-E5 DxO PureRAW linear DNGs (Model
+                # X-E5) are NOT misrouted as THETA raw (they need Step1+IDT first).
                 theta_raw_dngs = sorted(
-                    [f for f in raw_files if f.suffix.lower() == ".dng"],
+                    [
+                        f for f in raw_files
+                        if f.suffix.lower() == ".dng"
+                        and self._is_theta_z1_camera_model(
+                            self._normalize_camera_model(self._detect_camera_model(f))
+                        )
+                    ],
                     key=lambda p: str(p),
                 )
                 for dng_path in theta_raw_dngs:
@@ -2419,7 +2751,7 @@ class WorkerThread(QThread):
                 self._emit_log_divider("Step 1/3: 現像（RAW→TIFF）開始")
                 for i, raw_path in enumerate(raw_files, 1):
                     self._check_abort()
-                    directory = raw_path.parent
+                    directory = self._develop_anchor_dir(raw_path)
                     export_dir = processed_dirs.get(directory)
                     if export_dir is None:
                         export_dir = self._prepare_export_dir(directory)
@@ -2484,7 +2816,7 @@ class WorkerThread(QThread):
                     tiff_path, export_dir = self._find_existing_tiff(raw_path)
                     if not tiff_path:
                         continue
-                    processed_dirs[raw_path.parent] = export_dir
+                    processed_dirs[self._develop_anchor_dir(raw_path)] = export_dir
                     raw_items.append((raw_path, tiff_path, export_dir))
 
             if allow_direct_step2_idt and not raw_items:
@@ -2550,6 +2882,14 @@ class WorkerThread(QThread):
                 }
                 tool_label = tool_label_map.get(idt_tool, idt_tool)
                 self._emit_log_divider(f"Step 2/3: IDT 適用 ({tool_label})")
+                # Record exactly which OCIO/IDT config produced this Step2 output
+                # (goes to the file log too) — essential traceability while the show
+                # config migrates (v1.4.0beta -> v1.5.0 ACES2.0).
+                self._emit_progress_log(f"  IDT OCIO config: {self.idt_ocio_config_path}")
+                ocio_name = self._read_ocio_config_name(self.idt_ocio_config_path)
+                if ocio_name:
+                    self._emit_progress_log(f"  IDT OCIO name: {ocio_name}")
+                self._emit_progress_log(f"  IDT working/output space: {self.ocio_output_space}")
                 self.progress_update.emit(f"  出力設定: {self._idt_output_label()}")
                 if self.auto_step4_chj2:
                     self.progress_update.emit(
@@ -2772,14 +3112,14 @@ class WorkerThread(QThread):
                             for search_dir in search_dirs:
                                 if not search_dir or not Path(search_dir).is_dir():
                                     continue
-                                for c in Path(search_dir).glob(f"{raw_path.stem}_ACEScg*"):
+                                for c in Path(search_dir).glob(f"{canonical_raw_stem(raw_path)}_ACEScg*"):
                                     if c.is_file() and self._is_acescg_output_name(c.name):
                                         candidates.append(c)
                             if not candidates:
                                 self.finished.emit(
                                     False,
                                     "Step 3 failed: ACEScg出力が見つかりません: "
-                                    f"{self._get_step2_cache_dir(raw_path)} / {raw_path.stem}_ACEScg*",
+                                    f"{self._get_step2_cache_dir(raw_path)} / {canonical_raw_stem(raw_path)}_ACEScg*",
                                 )
                                 return
                             candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -2828,15 +3168,22 @@ class WorkerThread(QThread):
                         cam_model = self._detect_camera_model(source_path) if source_path else None
                         if not cam_model:
                             cam_model = self._detect_camera_model(exr_path)
+                        if not cam_model:
+                            # Camera Model is never stored in the EXR header; in DEV manual
+                            # stitch the user vouches for the footage, so use the forced model.
+                            cam_model = getattr(self, "_manual_stitch_camera", None)
                         if not _accept_chj2_xe5_only(cam_model, Path(exr_path).name):
                             continue
                         ptgui_inputs.setdefault(ptgui_export_dir, []).append(exr_path)
                         ptgui_input_sources.setdefault(ptgui_export_dir, {})[Path(exr_path).name] = (
                             source_path or exr_path
                         )
-                        if not source_path:
-                            continue
-                        source_meta = self._get_source_exposure_metadata(source_path)
+                        # Exposure: prefer the developed source; fall back to the EXR's own
+                        # embedded nuke/exif when the source file is gone (PTGui HDR merge
+                        # needs the per-image EV or it collapses to black).
+                        source_meta = (
+                            self._get_source_exposure_metadata(source_path) if source_path else {}
+                        ) or self._read_exr_embedded_exposure(exr_path)
                         if source_meta:
                             ptgui_image_metadata.setdefault(ptgui_export_dir, {})[Path(exr_path).name] = source_meta
                         if cam_model:
@@ -3244,14 +3591,20 @@ class WorkerThread(QThread):
                                     "status": "STITCHED",
                                     "detail": str(chart_export_dir),
                                 }
-                self.progress_update.emit("✓ PTGui スティッチ完了")
-                if chart_relocated_outputs:
-                    stitch_output_label = "PTGui スティッチ（chart→K_SHOW/Hdris へ移動）"
-                else:
-                    if self.is_dev_session and chart_stitch_jobs:
+                if ptgui_inputs:
+                    self.progress_update.emit("✓ PTGui スティッチ完了")
+                    if chart_relocated_outputs:
+                        stitch_output_label = "PTGui スティッチ（chart→K_SHOW/Hdris へ移動）"
+                    elif self.is_dev_session and chart_stitch_jobs:
                         stitch_output_label = "PTGui スティッチ（chart は DEV mode のため step3 に保持）"
                     else:
                         stitch_output_label = "PTGui スティッチ"
+                else:
+                    # All inputs were skipped (only reachable via the CHJ2 non-X-E5 filter;
+                    # any other empty-input case already returned a failure above). Nothing
+                    # was stitched, so keep the skip label and do NOT emit a完了 message —
+                    # otherwise the run reports a green success with an empty output folder.
+                    self.progress_update.emit("  PTGui スティッチ: 出力なし（全入力スキップ）")
             elif self.run_step3 and self.stitch_engine == "nuke_merge":
                 self._check_abort()
                 self._emit_log_divider("Step 3/3: Nuke Merge 開始（THETA Z1 only）")
@@ -3338,6 +3691,9 @@ class WorkerThread(QThread):
             # source folders (the run completed, so the intermediates are no longer needed).
             if self.delete_cache_after:
                 source_dirs = {Path(d) for d in processed_dirs.keys()}
+                # Anchored dir = where caches now live; .parent also covers any
+                # caches left in a DNG subfolder by an earlier tool version.
+                source_dirs |= {self._develop_anchor_dir(raw) for raw, _t, _e in raw_items}
                 source_dirs |= {Path(raw).parent for raw, _t, _e in raw_items}
                 cache_cleanup_count = self._delete_caches(source_dirs)
 
@@ -3403,7 +3759,14 @@ class WorkerThread(QThread):
                 for chart_dir, reason, stitch_status in skipped_chart_dirs:
                     output_lines.append(f"  - {Path(chart_dir).parent.name} [{stitch_status}]: {reason}")
 
-            result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + "\n".join(export_folders_str)
+            if self._manual_staged_root:
+                copied = self._collect_manual_stitch_outputs(self._manual_staged_root)
+                if copied:
+                    output_lines.append(f"DEV 手動stitch 出力 ({len(copied)} files) -> {self._manual_output_dir}")
+                    export_folders_str = [str(self._manual_output_dir)]
+
+            export_folders_block = "\n".join(export_folders_str) if export_folders_str else "  （出力なし）"
+            result_msg = "\n".join(output_lines) + "\n\n出力フォルダ:\n" + export_folders_block
             self.finished.emit(True, result_msg)
 
         except InterruptedError:
@@ -3630,6 +3993,14 @@ class MainWindow(QMainWindow):
         self.delete_cache_checkbox.setChecked(False)
         self.delete_cache_checkbox.toggled.connect(self.refresh_output_preview_labels)
         cache_layout.addWidget(self.delete_cache_checkbox)
+        self.dxo_input_checkbox = QCheckBox("DxO mode (.dng のみ / RAF無視)")
+        self.dxo_input_checkbox.setChecked(True)
+        self.dxo_input_checkbox.setToolTip(
+            "DxO PureRAW で現像済みの linear DNG を入力にするモード。\n"
+            "入力スキャンで .raf を無視し .dng のみを現像します。\n"
+            "親フォルダ一括処理で RAF と DxO DNG が両方現像される二重現像を防止します。"
+        )
+        cache_layout.addWidget(self.dxo_input_checkbox)
         self.cache_group.setLayout(cache_layout)
         layout.addWidget(self.cache_group)
 
@@ -3651,7 +4022,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.workflow_group)
 
         # Step 2: IDT
-        self.ocio_group = QGroupBox("Step 2: IDTを適用")
+        self.ocio_group = QGroupBox("Step 2: IDTを適用（CHJ）")
         ocio_layout_v = QVBoxLayout()
         self.step2_only_checkbox = self._create_step_toggle("idt")
         ocio_layout_v.addWidget(self.step2_only_checkbox)
@@ -3709,6 +4080,37 @@ class MainWindow(QMainWindow):
         ptgui_template_layout.addWidget(self.ptgui_template_override_browse_btn)
         self.ptgui_template_override_row.setVisible(self.is_dev_session)
         ptgui_layout.addWidget(self.ptgui_template_override_row)
+
+        # DEV manual stitch: two explicit IDT-applied EXR folders whose names don't follow
+        # the _bracket/_chart convention. Both required; staged + stitched next to the bracket.
+        self.manual_bracket_input = QLineEdit()
+        self.manual_bracket_input.setPlaceholderText("手動stitch: 通常bracket EXRフォルダ (36pc, DEV)")
+        self.manual_bracket_browse_btn = QPushButton("参照…")
+        self.manual_bracket_browse_btn.clicked.connect(
+            lambda: self._browse_for_row(self.manual_bracket_input)
+        )
+        self.manual_chart_input = QLineEdit()
+        self.manual_chart_input.setPlaceholderText("手動stitch: chart bracket EXRフォルダ (9pc, DEV)")
+        self.manual_chart_browse_btn = QPushButton("参照…")
+        self.manual_chart_browse_btn.clicked.connect(
+            lambda: self._browse_for_row(self.manual_chart_input)
+        )
+        self.manual_stitch_row = QWidget()
+        manual_stitch_layout = QVBoxLayout(self.manual_stitch_row)
+        manual_stitch_layout.setContentsMargins(0, 0, 0, 0)
+        _mb = QHBoxLayout()
+        _mb.setContentsMargins(0, 0, 0, 0)
+        _mb.addWidget(self.manual_bracket_input)
+        _mb.addWidget(self.manual_bracket_browse_btn)
+        manual_stitch_layout.addLayout(_mb)
+        _mc = QHBoxLayout()
+        _mc.setContentsMargins(0, 0, 0, 0)
+        _mc.addWidget(self.manual_chart_input)
+        _mc.addWidget(self.manual_chart_browse_btn)
+        manual_stitch_layout.addLayout(_mc)
+        self.manual_stitch_row.setVisible(self.is_dev_session)
+        ptgui_layout.addWidget(self.manual_stitch_row)
+
         self.stitch_note_label = QLabel("")
         self.stitch_note_label.setWordWrap(True)
         ptgui_layout.addWidget(self.stitch_note_label)
@@ -3716,7 +4118,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.ptgui_group)
 
         # Step 4: Final HDRI output (sun composite, or panorama re-render when no sun)
-        self.step4_group = QGroupBox("Step 4: Final HDRI Output")
+        self.step4_group = QGroupBox("Step 4: Final HDRI Output（CHJ）")
         step4_layout = QVBoxLayout()
         self.step4_only_checkbox = self._create_step_toggle("final_comp")
         step4_layout.addWidget(self.step4_only_checkbox)
@@ -4471,7 +4873,9 @@ class MainWindow(QMainWindow):
         tiff_files = sorted(
             [
                 f for f in Path(process_input_dir).rglob("*")
-                if f.suffix.lower() in (".tif", ".tiff") and not self._is_cache_path(f)
+                if f.suffix.lower() in (".tif", ".tiff")
+                and not WorkerThread._is_cache_path(f)
+                and not WorkerThread._is_stitched_output_path(f)
             ],
             key=lambda p: str(p),
         )
@@ -4594,17 +4998,37 @@ class MainWindow(QMainWindow):
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
         ocio_config_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
+        # DEV manual stitch: two explicit EXR folders (bracket + chart), both required.
+        manual_bracket_dir = self.manual_bracket_input.text().strip() if self.is_dev_session else ""
+        manual_chart_dir = self.manual_chart_input.text().strip() if self.is_dev_session else ""
+        manual_stitch_active = bool(self.is_dev_session and run_step3 and manual_bracket_dir and manual_chart_dir)
+        if manual_stitch_active:
+            bad = [d for d in (manual_bracket_dir, manual_chart_dir) if not Path(d).is_dir()]
+            if bad:
+                if self.log_handler:
+                    logging.getLogger().addHandler(self.log_handler)
+                QMessageBox.warning(self, "入力エラー", "手動stitchフォルダが無効です:\n" + "\n".join(bad))
+                return
         queued_input_dirs = getattr(self, "_queued_input_dirs", None)
         is_queue_continuation = bool(getattr(self, "_is_queue_continuation", False))
         self._is_queue_continuation = False
         if not is_queue_continuation:
             self._batch_results = []
+            # New batch: mint a run id so every log line of this run is greppable
+            # out of the day's concatenated log, and remember it for the END banner.
+            self._run_id = new_run_id()
+            self._run_started_monotonic = time.monotonic()
+        set_log_run_id(getattr(self, "_run_id", None))
         if queued_input_dirs:
             all_input_dirs = [str(d).strip() for d in queued_input_dirs if str(d).strip()]
             self._queued_input_dirs = None
+        elif manual_stitch_active:
+            # The main input folder is unused in manual mode; the worker stages from the
+            # two explicit folders. Use the bracket dir as the nominal processing dir.
+            all_input_dirs = [manual_bracket_dir]
         else:
             all_input_dirs = self.get_input_dirs()
-        if run_step1 or run_step2 or run_step3:
+        if (run_step1 or run_step2 or run_step3) and not manual_stitch_active:
             invalid = [d for d in all_input_dirs if not Path(d).is_dir()] if all_input_dirs else []
             if not all_input_dirs or invalid:
                 if self.log_handler:
@@ -4902,6 +5326,10 @@ class MainWindow(QMainWindow):
             self.log_text.append(f"Nuke Merge: {stitch_nuke_exe}\n")
         if run_step3 and chj2_mode:
             self.log_text.append("CHJ2 stitch filter: X-E5 以外の入力は Step3 でスキップ\n")
+        if manual_stitch_active:
+            self.log_text.append("DEV 手動stitch: 2フォルダ (bracket + chart) を変換構造にステージング\n")
+            self.log_text.append(f"  bracket: {manual_bracket_dir}\n")
+            self.log_text.append(f"  chart:   {manual_chart_dir}\n")
         if run_step4:
             self.log_text.append(f"Final template: {final_template_path}\n")
             if auto_step4_chj2:
@@ -4946,6 +5374,7 @@ class MainWindow(QMainWindow):
             chj2_mode=chj2_mode,
             cache_mode=self.cache_mode_checkbox.isChecked(),
             delete_cache_after=(self.cache_mode_checkbox.isChecked() and self.delete_cache_checkbox.isChecked()),
+            dxo_input_mode=self.dxo_input_checkbox.isChecked(),
             final_normal_exr=final_normal_exr,
             final_sun_exr=final_sun_exr,
             final_template_path=final_template_path,
@@ -4958,10 +5387,68 @@ class MainWindow(QMainWindow):
             idt_output_bit_depth=idt_output_bit_depth,
             sun_merge_mode=sun_merge_mode,
             nuke_merge_ocio_path=nuke_merge_ocio_path,
+            manual_stitch_bracket_dir=(manual_bracket_dir or None) if manual_stitch_active else None,
+            manual_stitch_chart_dir=(manual_chart_dir or None) if manual_stitch_active else None,
         )
         self._worker_base_args = (self.config, workflow, color_suffix)
         self._worker_kwargs = worker_kwargs
         self._current_processing_dir = process_input_dir
+
+        # Capture the user's GUI selections for this run so the log records what
+        # was actually requested per step (not just that a run happened).
+        def _combo_label(combo):
+            try:
+                return combo.currentText().strip() or str(combo.currentData())
+            except Exception:
+                return str(getattr(combo, "currentData", lambda: "")())
+        show_label = _combo_label(self.show_preset_combo)
+        step_choices = []
+        if run_step1:
+            step_choices.append(
+                f"Step1 現像(RAW→TIFF): workflow={workflow}"
+                + (", input=DxO DNG only (RAF無視)" if self.dxo_input_checkbox.isChecked() else "")
+                + (f", suffix={color_suffix}" if color_suffix else "")
+            )
+        if run_step2:
+            if apply_ocio:
+                step_choices.append(
+                    f"Step2 IDT: backend={idt_backend_pref or '?'}, "
+                    f"out={idt_output_format or 'tiff'}/{idt_output_bit_depth}bit, "
+                    f"OCIO={ocio_config_path or '(none)'}"
+                )
+            else:
+                step_choices.append("Step2 メタデータ反映 (IDT無効)")
+        if run_step3:
+            s3 = f"Step3 スティッチ: engine={stitch_engine or 'ptgui'}"
+            if ptgui_template_override_path:
+                s3 += f", template_override={ptgui_template_override_path}"
+            if manual_stitch_active:
+                s3 += " [DEV manual: bracket+chart]"
+            step_choices.append(s3)
+        if run_step4:
+            if auto_step4_chj2:
+                step_choices.append("Step4 sun合成: CHJ2 auto (step3出力をペアリング)")
+            else:
+                step_choices.append(
+                    f"Step4 sun合成: 単発, template={final_template_path or '(none)'}"
+                )
+        nuke_label = None
+        try:
+            nuke_label = self.nuke_combo.currentText().strip()
+        except Exception:
+            nuke_label = None
+
+        self._log_run_banner(
+            process_input_dir,
+            all_input_dirs,
+            run_step1, run_step2, run_step3, run_step4,
+            workflow,
+            is_queue_continuation,
+            manual_stitch_active,
+            show_label=show_label,
+            step_choices=step_choices,
+            nuke_label=nuke_label,
+        )
         self.worker = WorkerThread(self.config, process_input_dir, workflow, color_suffix, **worker_kwargs)
         self.worker.progress_update.connect(self.update_progress)
         self.worker.warning_popup.connect(self.on_worker_warning_popup)
@@ -4978,6 +5465,63 @@ class MainWindow(QMainWindow):
     def update_progress(self, message):
         """Update progress in the log output."""
         self.log_text.append(str(message or ""))
+
+    def _log_run_banner(self, process_dir, all_input_dirs, run_step1, run_step2,
+                        run_step3, run_step4, workflow, is_queue_continuation,
+                        manual_stitch_active, show_label=None, step_choices=None,
+                        nuke_label=None):
+        """Write a per-run START banner to the daily log file.
+
+        Records the show (project preset) and the user's per-step (Step1~4)
+        choices, so the log shows what each run was actually asked to do — not
+        just that a run happened. Only the first input of a batch opens a run;
+        queued continuations log a lighter per-input line under the same run id.
+        This is what lets one run be isolated in a day's concatenated log.
+        """
+        run_id = getattr(self, "_run_id", "-")
+        steps = [s for s, on in (
+            ("Step1", run_step1), ("Step2", run_step2),
+            ("Step3", run_step3), ("Step4", run_step4),
+        ) if on] or ["(none)"]
+        if is_queue_continuation:
+            logging.info("------------------------------------------------------------------------")
+            logging.info(f"RUN CONT  input -> {process_dir}")
+            return
+        bar = "========================================================================"
+        logging.info(bar)
+        logging.info(
+            f"RUN START id={run_id}  show={show_label or '?'}  "
+            f"workflow={workflow}  steps={'+'.join(steps)}"
+        )
+        if nuke_label:
+            logging.info(f"  nuke: {nuke_label}")
+        if manual_stitch_active:
+            logging.info("  mode: DEV manual stitch (bracket + chart folders)")
+        # Per-step user choices.
+        logging.info("  choices:")
+        for line in (step_choices or ["(no step selected)"]):
+            logging.info(f"    - {line}")
+        logging.info(f"  inputs ({len(all_input_dirs)}):")
+        for d in all_input_dirs:
+            logging.info(f"    - {d}")
+        logging.info(bar)
+
+    def _log_run_end_banner(self):
+        """Write a per-run END banner (status tally + elapsed) to the log file."""
+        run_id = getattr(self, "_run_id", "-")
+        results = getattr(self, "_batch_results", []) or []
+        total = len(results)
+        failed = [r for r in results if not r.get("success")]
+        succeeded = total - len(failed)
+        started = getattr(self, "_run_started_monotonic", None)
+        elapsed = f"{time.monotonic() - started:.1f}s" if started else "?"
+        bar = "========================================================================"
+        logging.info(bar)
+        logging.info(
+            f"RUN END   id={run_id}  {succeeded}/{total} succeeded, "
+            f"{len(failed)} failed  elapsed={elapsed}"
+        )
+        logging.info(bar)
 
     def processing_finished(self, success, message):
         """Handle completion of processing."""
@@ -5044,6 +5588,11 @@ class MainWindow(QMainWindow):
                     if detail:
                         self.log_text.append(f"     {detail[0]}")
                         logging.info(f"HDRI batch item {idx} detail: {detail[0]}")
+
+        # Batch fully drained: close the run with an END banner, then clear the
+        # run id so any stray log lines before the next run are not misattributed.
+        self._log_run_end_banner()
+        set_log_run_id(None)
 
         self.progress_bar.setVisible(False)
         self.start_btn.setEnabled(True)

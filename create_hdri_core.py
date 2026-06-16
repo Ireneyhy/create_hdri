@@ -56,6 +56,40 @@ def _get_k_tools_root():
     return Path(value)
 
 
+# --- Per-run log tagging ---------------------------------------------------
+# The daily log file (create_hdri_YYYYMMDD.log) accumulates every batch run of
+# the day back-to-back. Without a marker it is impossible to tell where one run
+# ends and the next begins (this is exactly what made the 2026-06-13 Step4
+# failure undiagnosable). We stamp every record with the active run id so a
+# single run can be grepped out of the day, and emit explicit START/END banners.
+_CURRENT_RUN_ID = "-"
+
+
+class _RunContextFilter(logging.Filter):
+    """Inject the active run id into every log record as %(run_id)s."""
+
+    def filter(self, record):
+        record.run_id = _CURRENT_RUN_ID
+        return True
+
+
+def new_run_id():
+    """Mint a short, sortable, collision-resistant run id (HHMMSS-xxxx)."""
+    import uuid
+    return f"{time.strftime('%H%M%S')}-{uuid.uuid4().hex[:4]}"
+
+
+def set_log_run_id(run_id):
+    """Set the run id stamped onto subsequent log records ('-' to clear)."""
+    global _CURRENT_RUN_ID
+    _CURRENT_RUN_ID = str(run_id).strip() if run_id else "-"
+    return _CURRENT_RUN_ID
+
+
+def get_log_run_id():
+    return _CURRENT_RUN_ID
+
+
 def setup_logging():
     """Configures logging to file and console."""
     LOG_DIR.mkdir(exist_ok=True)
@@ -63,13 +97,18 @@ def setup_logging():
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] - %(message)s",
+        format="%(asctime)s [%(levelname)s] [run %(run_id)s] - %(message)s",
         handlers=[
             logging.FileHandler(log_file, encoding="utf-8"),
             logging.StreamHandler(sys.stdout),
         ],
         force=True,
     )
+    # Attach the run-context filter to every handler so %(run_id)s is always
+    # populated (a missing field would otherwise raise on format).
+    run_filter = _RunContextFilter()
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(run_filter)
 
 
 def _log_once(key, level, message):
@@ -87,8 +126,26 @@ def _sanitize_suffix(label):
     return safe
 
 
+def canonical_raw_stem(raw_path):
+    """Camera frame stem with any DxO PureRAW export suffix stripped.
+
+    DxO PureRAW writes linear DNGs named like `DSCF2764-DxO_DeepPRIME 3.dng`
+    (DeepPRIME variant + a space). When the create_hdri pre-step is DxO, we want
+    every developed output (Step1 TIFF, Step2 EXR, PTGui inputs) to use the
+    canonical `DSCF2764` — both for naming consistency with native RAF runs and
+    to avoid the embedded space breaking stem-based matching / CLI tools.
+
+    For native RAF/ARW/non-DxO DNG inputs this is a no-op (returns the plain
+    stem), so RAF and THETA-Z1 paths are unaffected.
+    """
+    stem = Path(raw_path).stem
+    canonical = re.sub(r"[ _-]+DxO.*$", "", stem, flags=re.IGNORECASE)
+    canonical = canonical.rstrip(" -_")
+    return canonical or stem
+
+
 def build_output_basename(raw_path, color_suffix=None):
-    base = Path(raw_path).stem
+    base = canonical_raw_stem(raw_path)
     suffix = _sanitize_suffix(color_suffix)
     if suffix:
         return f"{base}_{suffix}"
@@ -967,11 +1024,12 @@ def embed_exr_metadata(source_raw, target_exr, exiftool_path):
 
         oiiotool_cmd.extend(["-o", str(target_exr)])
 
-        # Run oiiotool
-        logging.info(f"Running oiiotool to embed metadata: {' '.join(oiiotool_cmd[:10])}...")
+        # Run oiiotool (per-frame; keep the command echo + success at DEBUG to
+        # avoid flooding the log once per bracket frame — failures still WARN below)
+        logging.debug(f"Running oiiotool to embed metadata: {' '.join(oiiotool_cmd[:10])}...")
         result = subprocess.run(oiiotool_cmd, capture_output=True, text=True, encoding="utf-8", **no_window_kwargs())
         if result.returncode == 0:
-            logging.info(f"Successfully embedded EXIF metadata into {Path(target_exr).name}")
+            logging.debug(f"Successfully embedded EXIF metadata into {Path(target_exr).name}")
             return True
         else:
             logging.warning(f"oiiotool failed: {result.stderr}")
@@ -1070,7 +1128,9 @@ def tag_tiff_acescg_icc(config, target_tiff, icc_profile_path=None):
             logging.debug(process.stdout.strip())
         if process.stderr:
             logging.warning(process.stderr.strip())
-        logging.info(f"Assigned ACEScg ICC profile to TIFF: {target_path.name}")
+        # Per-TIFF success is noise (fires once per bracket frame, 36+/shot).
+        # Keep at DEBUG; failures below still log at WARNING.
+        logging.debug(f"Assigned ACEScg ICC profile to TIFF: {target_path.name}")
         return True
     except FileNotFoundError:
         logging.warning(f"exiftool not found: {cmd[0]}. Skipping ICC profile tag.")
