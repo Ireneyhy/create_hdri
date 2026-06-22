@@ -127,21 +127,22 @@ def _sanitize_suffix(label):
 
 
 def canonical_raw_stem(raw_path):
-    """Camera frame stem with any DxO PureRAW export suffix stripped.
+    """Leading camera frame id, dropping any DxO PureRAW export suffix.
 
-    DxO PureRAW writes linear DNGs named like `DSCF2764-DxO_DeepPRIME 3.dng`
-    (DeepPRIME variant + a space). When the create_hdri pre-step is DxO, we want
-    every developed output (Step1 TIFF, Step2 EXR, PTGui inputs) to use the
-    canonical `DSCF2764` — both for naming consistency with native RAF runs and
-    to avoid the embedded space breaking stem-based matching / CLI tools.
+    DxO PureRAW writes linear DNGs whose name is the camera stem plus an export
+    suffix that varies by operator/version, e.g. `DSCF2332-20260215-DxO_DeepPRIME 3.dng`
+    (an inserted shoot-date token + DeepPRIME variant + copy index with a space).
+    Rather than enumerate every suffix shape, we keep only the leading camera id
+    (`DSCF2332`, `BIS_0002`, `_DSC0001`, …) and discard whatever follows, so every
+    developed output (Step1 TIFF, Step2 EXR, PTGui inputs) matches native RAF
+    naming and no embedded space/date breaks stem-based matching or CLI tools.
 
-    For native RAF/ARW/non-DxO DNG inputs this is a no-op (returns the plain
+    For native RAF/ARW/non-DxO DNG inputs this is a no-op (the id is the whole
     stem), so RAF and THETA-Z1 paths are unaffected.
     """
     stem = Path(raw_path).stem
-    canonical = re.sub(r"[ _-]+DxO.*$", "", stem, flags=re.IGNORECASE)
-    canonical = canonical.rstrip(" -_")
-    return canonical or stem
+    m = re.match(r"^(_?[A-Za-z]*_?\d+)", stem)
+    return m.group(1) if m else stem
 
 
 def build_output_basename(raw_path, color_suffix=None):

@@ -67,9 +67,16 @@ import time
 # once and reused across runs instead of being regenerated into every new export dir.
 STEP1_CACHE_DIRNAME = "create_hdri_step1_cache"
 STEP2_CACHE_DIRNAME = "create_hdri_step2_cache"
-# Step2 ACEScg output filename: <stem>_ACEScg[_<NN>bit].<ext>. The bit-depth token is
-# new; the legacy form (no token) is still matched so older outputs keep working.
-_ACESCG_OUTPUT_RE = re.compile(r"_acescg(?:_\d+bit)?\.(?:exr|tif|tiff)$", re.IGNORECASE)
+# Step2 ACEScg output filename: <stem>_ACEScg[_<look>][_<NN>bit].<ext>. The bit-depth
+# token is new; the legacy form (no token) is still matched so older outputs keep
+# working. An optional look suffix (e.g. _no_filter, when an OCIO override IDT is used)
+# may sit between _ACEScg and the bit-depth token, so allow any trailing _token run.
+_ACESCG_OUTPUT_RE = re.compile(r"_acescg(?:_[a-z0-9-]+)*\.(?:exr|tif|tiff)$", re.IGNORECASE)
+
+# When an OCIO override config is active, X-E5 footage is developed through this
+# colorspace (the ALEXA 35 No-Filter look) instead of the plain "Fujifilm X-E5" IDT.
+XE5_NOFILTER_IDT_COLORSPACE = "Fujifilm X-E5 - 4600K - Daylight (Alexa35 - No Filter)"
+XE5_NOFILTER_OUTPUT_SUFFIX = "no_filter"
 
 
 def derive_step4_output_dir_from_normal_exr(normal_exr_path):
@@ -243,6 +250,8 @@ class WorkerThread(QThread):
         idt_nuke_exe=None,
         idt_output_format="exr",
         idt_output_bit_depth="16",
+        idt_xe5_override_colorspace=None,
+        idt_output_name_suffix=None,
         sun_merge_mode=False,
         nuke_merge_ocio_path=None,
         manual_stitch_bracket_dir=None,
@@ -254,6 +263,14 @@ class WorkerThread(QThread):
         self.workflow = workflow
         self.color_suffix = color_suffix
         self.stitch_engine = stitch_engine or "ptgui"
+        # Brackets stitched/merged with fewer frames than their peers (e.g. an
+        # on-set capture that missed one exposure, 8 instead of 9). We proceed
+        # anyway and surface these as warnings in the markdown report.
+        self._short_frame_notes = []
+        # RAWs that could not be developed in Step1 (corrupt/truncated export,
+        # unsupported encoding). We skip them and continue the batch instead of
+        # aborting everything, and surface them in the markdown report.
+        self._skipped_inputs = []
         self.ptgui_template_path = Path(ptgui_template_path) if ptgui_template_path else None
         self.ptgui_sun_template_path = Path(ptgui_sun_template_path) if ptgui_sun_template_path else None
         self.ptgui_theta_template_path = Path(ptgui_theta_template_path) if ptgui_theta_template_path else None
@@ -281,6 +298,15 @@ class WorkerThread(QThread):
         self.final_output_dir = Path(final_output_dir) if final_output_dir else None
         self.idt_mode = idt_mode
         self.idt_ocio_config_path = Path(idt_ocio_config_path) if idt_ocio_config_path else None
+        # OCIO override IDT: when set, X-E5 footage develops through this colorspace
+        # (the ALEXA 35 No-Filter look) and outputs carry idt_output_name_suffix to
+        # distinguish them from the plain "Fujifilm X-E5" IDT (also keeps Step2 caches
+        # from colliding between the two looks).
+        self.idt_xe5_override_colorspace = (str(idt_xe5_override_colorspace).strip()
+                                            if idt_xe5_override_colorspace else None)
+        self.idt_output_name_suffix = re.sub(
+            r"[^a-z0-9_-]+", "", str(idt_output_name_suffix or "").strip().lower()
+        )
         self.idt_backend_pref = idt_backend_pref
         self.idt_nuke_exe = idt_nuke_exe
         self.idt_output_format = self._normalize_idt_output_format(idt_output_format)
@@ -576,14 +602,29 @@ class WorkerThread(QThread):
             tail = tail[-4:]
         return "/".join(tail) if tail else text
 
+    def _record_short_frame_note(self, label, got, expected, *, kind="bracket"):
+        """Record (and log) a bracket/chart stitched with fewer frames than its
+        peers (e.g. a capture that missed one exposure). We proceed regardless;
+        the note is surfaced in the markdown report. Returns the note string."""
+        missing = max(int(expected) - int(got), 0)
+        note = f"{label}: {got}/{expected} frames ({kind}, {missing} missing)"
+        if note not in self._short_frame_notes:
+            self._short_frame_notes.append(note)
+        self._emit_progress_log(f"  ⚠ short {kind} (proceeding): {note}")
+        return note
+
     def _format_chart_report_status(self, chart_info):
         if not chart_info:
             return "NO _chart", ""
 
         status = str(chart_info.get("status") or "").strip().upper() or "UNKNOWN"
         detail = str(chart_info.get("detail") or "").strip()
+        note = str(chart_info.get("note") or "").strip()
         if status == "STITCHED":
-            return "STITCHED", self._compact_report_path(detail)
+            text = self._compact_report_path(detail)
+            if note:
+                text = f"{text}  ⚠ {note}" if text else f"⚠ {note}"
+            return "STITCHED", text
         if status == "SKIPPED":
             return "SKIPPED", detail
         return status, detail
@@ -698,7 +739,7 @@ class WorkerThread(QThread):
             "- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。",
             "- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。",
             "- `NO _chart`: 対象ショットに `_chart` 素材が無く、chart stitch 対象ではない状態です。",
-            "- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、フレーム数が 9+36 でない、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。",
+            "- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、パノラマ36枚が揃わない（chart は8枚まで許容し、不足分は Short Brackets に記録）、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。",
             "- `FAILED` (`Chart Stitch`): スティッチ処理そのものが失敗した状態です（`_bracket` の PTGui プロジェクト未生成・PTGui 実行エラー・出力配置の失敗など）。",
             "",
             "## Assets",
@@ -805,7 +846,7 @@ class WorkerThread(QThread):
         lines.append("- `NO_PAIR`: `_bracket` / `_bracket_sun` の Step3 EXR ペア自体が見つからず、合成対象を作れなかった状態です。")
         lines.append("- `STITCHED`: `_chart` が検出され、chart stitch が正常に完了した状態です。")
         lines.append("- `NO _chart`: 対象ショットに `_chart` 入力が無く、chart stitch 対象ではない状態です。")
-        lines.append("- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、フレーム数が 9+36 でない、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。")
+        lines.append("- `SKIPPED` (`Chart Stitch`): 自動スティッチを見送った状態です。対応する `_bracket` が無い／チャート・ブラケットの番号が対応しない（要手動確認）、パノラマ36枚が揃わない（chart は8枚まで許容し、不足分は Short Brackets に記録）、映像の特徴が乏しく角度検出できなかった（cv2 未インストール含む）などが該当します。同一ショット内に割り当て不能なチャートが1つでもあると、そのショットのチャートは全て SKIPPED になります。")
         lines.append("- `FAILED` (`Chart Stitch`): スティッチ処理そのものが失敗した状態です（`_bracket` の PTGui プロジェクト未生成・PTGui 実行エラー・出力配置の失敗など）。")
         lines.append("")
 
@@ -825,6 +866,32 @@ class WorkerThread(QThread):
         else:
             lines.append("- None")
         lines.append("")
+
+        skipped_inputs = list(getattr(self, "_skipped_inputs", []) or [])
+        if skipped_inputs:
+            lines.append("## Unreadable Inputs (スキップ)")
+            lines.append("")
+            lines.append(
+                "以下の RAW は現像（Step1）に失敗したためスキップしました。"
+                "DxO の書き出し失敗・破損・未対応エンコードの可能性があります。"
+                "該当ブラケットは枚数が減るため、上記/下記の Short Brackets も参照してください。"
+                "必要なら DxO から再書き出ししてください。"
+            )
+            for src, detail in skipped_inputs:
+                lines.append(f"- ⚠ {detail}")
+            lines.append("")
+
+        short_notes = list(getattr(self, "_short_frame_notes", []) or [])
+        if short_notes:
+            lines.append("## Short Brackets (フレーム数不足)")
+            lines.append("")
+            lines.append(
+                "以下は本来より露出枚数が少ない（例: 9枚のところ8枚）状態でも処理を続行したブラケットです。"
+                "撮影時のフレーム抜けが疑われます。HDRのダイナミックレンジが片側で僅かに不足します。"
+            )
+            for note in short_notes:
+                lines.append(f"- ⚠ {note}")
+            lines.append("")
 
         lines.append("## Processed Shots")
         lines.append("")
@@ -989,7 +1056,10 @@ class WorkerThread(QThread):
     ):
         chart_inputs = sorted([Path(p) for p in chart_inputs], key=lambda p: p.name)
         bracket_inputs = sorted([Path(p) for p in bracket_inputs], key=lambda p: p.name)
-        if len(chart_inputs) != 9 or len(bracket_inputs) != 36:
+        # The panorama (4 angles x 9 EV) must be complete: the stride-9 grouping
+        # and angle replacement below depend on exactly 36 frames. The chart group
+        # itself may be one exposure short (8); compare_count below tolerates that.
+        if len(bracket_inputs) != 36 or len(chart_inputs) not in (8, 9):
             return None, "unexpected frame counts"
 
         chart_sources = chart_sources or {}
@@ -1128,9 +1198,12 @@ class WorkerThread(QThread):
 
             chart_inputs = sorted({Path(p) for p in ptgui_inputs.get(chart_export_dir, [])}, key=lambda p: p.name)
             bracket_inputs = sorted({Path(p) for p in ptgui_inputs.get(bracket_export_dir, [])}, key=lambda p: p.name)
-            if len(chart_inputs) != 9 or len(bracket_inputs) != 36:
+            # Panorama must be complete (36 = 4 angles x 9 EV) for stride-9 angle
+            # detection/replacement; the chart group may miss one exposure (8) and
+            # we still proceed, noting it in the report.
+            if len(bracket_inputs) != 36 or len(chart_inputs) not in (8, 9):
                 detail = (
-                    f"expected 9 chart + 36 bracket frames for {chart_export_dir}, "
+                    f"expected 9 (or 8) chart + 36 bracket frames for {chart_export_dir}, "
                     f"got {len(chart_inputs)} + {len(bracket_inputs)}"
                 )
                 self._emit_progress_log(f"  CHJ2 chart stitch skipped: {detail}")
@@ -1138,6 +1211,12 @@ class WorkerThread(QThread):
                 _drop_chart(chart_export_dir)
                 skipped_charts.append((chart_export_dir, detail, "SKIPPED"))
                 continue
+
+            short_chart_note = None
+            if len(chart_inputs) < 9:
+                short_chart_note = self._record_short_frame_note(
+                    f"chart {chart_export_dir.parent.name}", len(chart_inputs), 9, kind="chart"
+                )
 
             angle_index, detail = self._detect_chart_replacement_angle(
                 chart_inputs,
@@ -1178,6 +1257,7 @@ class WorkerThread(QThread):
                 "camera_models": merged_camera_models,
                 "angle_index": angle_index,
                 "detail": detail,
+                "short_note": short_chart_note,
             })
 
             ptgui_inputs.pop(chart_export_dir, None)
@@ -1266,8 +1346,12 @@ class WorkerThread(QThread):
         oiiotool: the launcher restricts PATH, so a bare `shutil.which('oiiotool')`
         resolves at the dev shell but returns None under K_AppLauncher."""
         try:
+            # Accept both the legacy prefixed name (NukeInputFilename, EXRs written
+            # before noprefix) and the un-prefixed name (InputFilename, written with
+            # 'do not attach prefix' on). Only the existing tag prints a value.
             out = subprocess.check_output(
-                [str(self.config.exiftool), "-s", "-s", "-s", "-NukeInputFilename", str(exr_path)],
+                [str(self.config.exiftool), "-s", "-s", "-s",
+                 "-NukeInputFilename", "-InputFilename", str(exr_path)],
                 text=True, encoding="utf-8", errors="replace", **no_window_kwargs(),
             )
         except Exception:
@@ -1285,10 +1369,16 @@ class WorkerThread(QThread):
         it can drop straight into PTGui injection."""
         import json as _json
         try:
+            # Request both the legacy prefixed tags (NukeExif2*, EXRs written before
+            # noprefix) and the un-prefixed tags (Exif2*, written with 'do not attach
+            # prefix' on). exiftool only emits keys that exist, so we read whichever
+            # the EXR carries.
             out = subprocess.check_output(
                 [str(self.config.exiftool), "-j", "-n",
                  "-NukeExif2ExposureTime", "-NukeExif2FNumber",
                  "-NukeExif2ISOSpeedRatings", "-NukeExif2ExposureBiasValue",
+                 "-Exif2ExposureTime", "-Exif2FNumber",
+                 "-Exif2ISOSpeedRatings", "-Exif2ExposureBiasValue",
                  str(exr_path)],
                 text=True, encoding="utf-8", errors="replace", **no_window_kwargs(),
             )
@@ -1307,11 +1397,17 @@ class WorkerThread(QThread):
             except (TypeError, ValueError):
                 return None
 
+        def _pick(*keys):
+            for k in keys:
+                if r.get(k) is not None:
+                    return _num(r.get(k))
+            return None
+
         vals = {
-            "aperture": _num(r.get("NukeExif2FNumber")),
-            "exposuretime": _num(r.get("NukeExif2ExposureTime")),
-            "iso": _num(r.get("NukeExif2ISOSpeedRatings")),
-            "exposurebias": _num(r.get("NukeExif2ExposureBiasValue")),
+            "aperture": _pick("NukeExif2FNumber", "Exif2FNumber"),
+            "exposuretime": _pick("NukeExif2ExposureTime", "Exif2ExposureTime"),
+            "iso": _pick("NukeExif2ISOSpeedRatings", "Exif2ISOSpeedRatings"),
+            "exposurebias": _pick("NukeExif2ExposureBiasValue", "Exif2ExposureBiasValue"),
         }
         return {k: v for k, v in vals.items() if v is not None}
 
@@ -1325,7 +1421,7 @@ class WorkerThread(QThread):
             return embedded
 
         base = exr_path.stem
-        acescg_match = re.match(r"^(.*)_acescg(?:_\d+bit)?$", exr_path.stem, re.IGNORECASE)
+        acescg_match = re.match(r"^(.*)_acescg(?:_[a-z0-9-]+)*$", exr_path.stem, re.IGNORECASE)
         if acescg_match:
             base = acescg_match.group(1)
         # Step1 Nuke extra-render naming: *_nuke_exr16/exr32/tiff16/tiff32
@@ -1954,9 +2050,14 @@ class WorkerThread(QThread):
         return self._develop_anchor_dir(raw_path) / self._cache_dirname(STEP2_CACHE_DIRNAME)
 
     def _idt_output_basename(self, stem, output_format, output_bit_depth):
-        """Step2 output filename, encoding format + bit depth: <stem>_ACEScg_<NN>bit.<ext>."""
+        """Step2 output filename, encoding format + bit depth:
+        <stem>_ACEScg[_<look>]_<NN>bit.<ext>. The optional look token (e.g. _no_filter)
+        is present when an OCIO override IDT is active so the two looks never share a
+        Step2 cache entry or output name."""
         depth = str(output_bit_depth or "16").strip()
-        return f"{stem}_ACEScg_{depth}bit{self._idt_output_suffix_for(output_format)}"
+        look = getattr(self, "idt_output_name_suffix", "") or ""
+        look_tag = f"_{look}" if look else ""
+        return f"{stem}_ACEScg{look_tag}_{depth}bit{self._idt_output_suffix_for(output_format)}"
 
     def _cached_step2_output(self, raw_path, source_tiff, output_format, output_bit_depth):
         """Return an up-to-date cached Step2 ACEScg output for this RAW, or None.
@@ -2804,8 +2905,16 @@ class WorkerThread(QThread):
                         )
 
                     if not final_tiff:
-                        self.finished.emit(False, f"Step 1 failed: TIFF変換に失敗しました: {raw_path.name}")
-                        return
+                        if self.is_aborted():
+                            raise InterruptedError("Cancelled by user")
+                        # A single undecodable RAW (corrupt/truncated DxO export,
+                        # unsupported encoding) must not sink the whole batch. Skip it
+                        # and continue; the affected bracket becomes short and is handled
+                        # downstream (proceeds + noted). Surfaced in the report.
+                        detail = f"Step1 TIFF変換に失敗（破損/未対応の可能性）: {raw_path.name}"
+                        self._emit_progress_log(f"  ⚠ {detail} — このフレームをスキップして続行します")
+                        self._skipped_inputs.append((str(raw_path), detail))
+                        continue
 
                     raw_items.append((raw_path, final_tiff, export_dir))
                     self.progress_update.emit(f"✓ Step1作成: {raw_path.name}")
@@ -2828,6 +2937,30 @@ class WorkerThread(QThread):
                     processed_dirs.setdefault(export_dir, self._normalize_export_root(export_dir))
                     for tiff_path in sorted(files, key=lambda p: str(p)):
                         raw_items.append((tiff_path, tiff_path, self._normalize_export_root(export_dir)))
+
+            # Per-step resilience boundary: Step1 skips an undecodable RAW and keeps
+            # converting the rest (so every bad frame surfaces in one pass), but we do
+            # NOT continue to Step2+ with missing frames — a dropped bracket frame would
+            # silently corrupt the stitch. Halt here and let the user fix (re-export) the
+            # listed files, then re-run. (Step1-only runs are allowed to finish.)
+            if (
+                self.run_step1
+                and self._skipped_inputs
+                and (self.run_step2 or self.run_step3 or self.run_step4)
+            ):
+                names = ", ".join(Path(src).name for src, _ in self._skipped_inputs)
+                self._emit_progress_log(
+                    f"  Step1 変換失敗 {len(self._skipped_inputs)} 件 → ブラケット欠落を避けるため"
+                    f"後続ステップ(Step2以降)を中止します:"
+                )
+                for _src, detail in self._skipped_inputs:
+                    self._emit_progress_log(f"    - {detail}")
+                self.finished.emit(
+                    False,
+                    f"Step 1 で {len(self._skipped_inputs)} 件の変換に失敗したため中止しました"
+                    f"（破損/未対応の可能性）。該当ファイルを再書き出ししてから再実行してください: {names}",
+                )
+                return
 
             if not raw_items:
                 if allow_direct_step3:
@@ -2902,6 +3035,13 @@ class WorkerThread(QThread):
                     "ILCE-7RM5": "Sony ILCE-7RM5",
                     "RICOH THETA Z1": "RICOH THETA Z1",
                 }
+                if self.idt_xe5_override_colorspace:
+                    model_to_ocio["X-E5"] = self.idt_xe5_override_colorspace
+                    self._emit_progress_log(
+                        f"  IDT override: X-E5 -> {self.idt_xe5_override_colorspace}"
+                        + (f"  (output suffix: _{self.idt_output_name_suffix})"
+                           if self.idt_output_name_suffix else "")
+                    )
                 acescg_exr_tag_count = 0
                 acescg_tiff_tag_count = 0
 
@@ -3320,12 +3460,35 @@ class WorkerThread(QThread):
                             chart_status_by_key[chart_key] = {"status": "PLANNED", "detail": ""}
 
                 if ptgui_inputs:
+                    # Expected frame count per peer group = (camera-model set, sun-vs-normal).
+                    # If most brackets in a group have N frames and one has fewer, that one
+                    # missed an exposure on set; we still stitch it but note it in the report.
+                    def _peer_group_key(ed):
+                        models = frozenset(
+                            self._normalize_camera_model(m)
+                            for m in ptgui_camera_models.get(ed, set()) if m
+                        )
+                        return (models, "_bracket_sun" in str(ed).lower())
+
+                    _peer_counts = {}
+                    for _ed, _ins in ptgui_inputs.items():
+                        _peer_counts.setdefault(_peer_group_key(_ed), []).append(
+                            len({Path(p).name for p in _ins})
+                        )
+                    _peer_expected = {g: max(c) for g, c in _peer_counts.items() if c}
+
                     for export_dir, inputs in sorted(ptgui_inputs.items(), key=lambda kv: str(kv[0])):
                         self._check_abort()
                         current_step3_export_dirs.add(Path(export_dir))
                         inputs_sorted = sorted({Path(p) for p in inputs}, key=lambda p: p.name)
                         self._emit_log_divider(f"PTGui: {export_dir}", "-")
                         self.progress_update.emit(f"  入力ファイル数: {len(inputs_sorted)}")
+                        _expected_cnt = _peer_expected.get(_peer_group_key(export_dir))
+                        if _expected_cnt and len(inputs_sorted) < _expected_cnt:
+                            self._record_short_frame_note(
+                                Path(export_dir).parent.name, len(inputs_sorted), _expected_cnt,
+                                kind="sun" if "_bracket_sun" in str(export_dir).lower() else "bracket",
+                            )
                         metadata_for_export = ptgui_image_metadata.get(export_dir, {})
                         camera_models = ptgui_camera_models.get(export_dir, set())
                         model_norms = {self._normalize_camera_model(m) for m in camera_models if m}
@@ -3580,6 +3743,7 @@ class WorkerThread(QThread):
                                 chart_status_by_key[chart_key] = {
                                     "status": "STITCHED",
                                     "detail": str(relocated_chart),
+                                    "note": chart_job.get("short_note"),
                                 }
                         else:
                             self.progress_update.emit(
@@ -3590,6 +3754,7 @@ class WorkerThread(QThread):
                                 chart_status_by_key[chart_key] = {
                                     "status": "STITCHED",
                                     "detail": str(chart_export_dir),
+                                    "note": chart_job.get("short_note"),
                                 }
                 if ptgui_inputs:
                     self.progress_update.emit("✓ PTGui スティッチ完了")
@@ -3801,6 +3966,10 @@ class MainWindow(QMainWindow):
         self.ptgui_theta_template_path = self._build_ptgui_theta_template_path()
         self.nuke_merge_ocio_env_path = None
         self.original_ocio_env = os.environ.get("OCIO")
+        # The OCIO config the current show-preset wants (the "base"); an optional
+        # user override is layered on top of this via _apply_ocio_override().
+        self._base_ocio_env = self.original_ocio_env
+        self._base_ocio_display = self.show_ocio_display_name
         self.is_dev_session = bool(os.environ.get("K_DEV_ROOT"))
         self._auto_set_path_steps = False
         self._nuke_combo_preset_locked = False
@@ -4055,6 +4224,28 @@ class MainWindow(QMainWindow):
         self.ocio_display_label.setWordWrap(True)
         ocio_layout_v.addWidget(self.ocio_display_label)
 
+        # OCIO override: swap the show OCIO config for a user-chosen one (e.g. the
+        # ACES 2.0 / ALEXA 35 No-Filter build). Applies to the IDT and final composite.
+        # When active, X-E5 develops through the No-Filter look and outputs get _no_filter.
+        self.ocio_override_checkbox = QCheckBox("OCIO override を使う")
+        self.ocio_override_checkbox.setToolTip(
+            "有効にすると下のパスの OCIO config で $OCIO を差し替えます (IDT と最終合成に適用)。\n"
+            "X-E5 は自動的に No-Filter ルックの IDT で現像され、出力名に _no_filter が付きます。"
+        )
+        self.ocio_override_checkbox.toggled.connect(self._on_ocio_override_changed)
+        ocio_layout_v.addWidget(self.ocio_override_checkbox)
+
+        ocio_override_row = QHBoxLayout()
+        self.ocio_override_input = QLineEdit()
+        self.ocio_override_input.setPlaceholderText("override .ocio / .ocioz パス")
+        self.ocio_override_input.setText(str(os.environ.get("K_HDRI_OCIO_OVERRIDE", "") or "").strip())
+        self.ocio_override_input.textChanged.connect(self._on_ocio_override_changed)
+        ocio_override_row.addWidget(self.ocio_override_input)
+        self.ocio_override_browse_btn = QPushButton("参照...")
+        self.ocio_override_browse_btn.clicked.connect(self._browse_ocio_override)
+        ocio_override_row.addWidget(self.ocio_override_browse_btn)
+        ocio_layout_v.addLayout(ocio_override_row)
+
         self.ocio_group.setLayout(ocio_layout_v)
         layout.addWidget(self.ocio_group)
 
@@ -4282,6 +4473,65 @@ class MainWindow(QMainWindow):
     def browse_directory(self):
         self._browse_for_row(self.dir_input)
 
+    def _resolve_ocio_override(self):
+        """Return the active OCIO override config Path, or None.
+
+        Active only when the checkbox is ticked AND the path points at an existing
+        .ocio/.ocioz file."""
+        try:
+            if not self.ocio_override_checkbox.isChecked():
+                return None
+            text = self.ocio_override_input.text().strip()
+        except Exception:
+            return None
+        if not text:
+            return None
+        path = Path(text)
+        return path if path.is_file() else None
+
+    def _apply_ocio_override(self):
+        """Single source of truth for $OCIO: layer the user override (if active) over
+        the current show-preset base config. Updates os.environ, ocio_config_path and
+        the display label so every Nuke subprocess (IDT, final composite) inherits it."""
+        override = self._resolve_ocio_override()
+        if override is not None:
+            os.environ["OCIO"] = str(override)
+            self.ocio_config_path = str(override)
+            self.ocio_display_label.setText(f"OCIO Override: {override.name}\n{override}")
+        else:
+            base = self._base_ocio_env
+            if base:
+                os.environ["OCIO"] = base
+            else:
+                os.environ.pop("OCIO", None)
+            self.ocio_config_path = self.show_ocio_config_path
+            self.ocio_display_label.setText(f"OCIO Config: {self._base_ocio_display}")
+
+    def _on_ocio_override_changed(self, *args):
+        self._apply_ocio_override()
+        try:
+            self.refresh_output_preview_labels()
+        except Exception:
+            pass
+
+    def _browse_ocio_override(self):
+        start_dir = (
+            str(Path(self.ocio_override_input.text()).parent)
+            if self.ocio_override_input.text().strip() else str(Path.home())
+        )
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "OCIO override config を選択",
+            start_dir,
+            "OCIO Config (*.ocio *.ocioz);;All Files (*)",
+        )
+        if file_path:
+            self.ocio_override_input.setText(file_path)
+            if not self.ocio_override_checkbox.isChecked():
+                self.ocio_override_checkbox.setChecked(True)
+            else:
+                self._apply_ocio_override()
+
     def browse_ptgui_template(self):
         """Open file browser dialog for optional PTGui template override."""
         start_dir = str(Path(self.ptgui_template_override_input.text()).parent) if self.ptgui_template_override_input.text().strip() else str(Path.home())
@@ -4404,13 +4654,10 @@ class MainWindow(QMainWindow):
             if self.nuke_combo.count() > 0:
                 self.nuke_combo.setCurrentIndex(0)
 
-            self.ocio_config_path = self.show_ocio_config_path
-            self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
             self.nuke_merge_ocio_env_path = None
-            if self.original_ocio_env is None:
-                os.environ.pop("OCIO", None)
-            else:
-                os.environ["OCIO"] = self.original_ocio_env
+            self._base_ocio_env = self.original_ocio_env
+            self._base_ocio_display = self.show_ocio_display_name
+            self._apply_ocio_override()
             self.refresh_output_preview_labels()
             return
 
@@ -4426,11 +4673,10 @@ class MainWindow(QMainWindow):
             ptgui_index = self.stitch_engine_combo.findData("ptgui")
             if ptgui_index >= 0:
                 self.stitch_engine_combo.setCurrentIndex(ptgui_index)
-            self.ocio_config_path = self.show_ocio_config_path
             self.nuke_merge_ocio_env_path = self.common_ocio_config_path
-            self.ocio_display_label.setText(f"OCIO Config: {self.common_ocio_config_path or '(K_SHOW is not set)'}")
-            if self.common_ocio_config_path:
-                os.environ["OCIO"] = self.common_ocio_config_path
+            self._base_ocio_env = self.common_ocio_config_path or self.original_ocio_env
+            self._base_ocio_display = self.common_ocio_config_path or "(K_SHOW is not set)"
+            self._apply_ocio_override()
             self.refresh_output_preview_labels()
             return
 
@@ -4444,13 +4690,10 @@ class MainWindow(QMainWindow):
             ptgui_index = self.stitch_engine_combo.findData("ptgui")
             if ptgui_index >= 0:
                 self.stitch_engine_combo.setCurrentIndex(ptgui_index)
-            self.ocio_config_path = self.show_ocio_config_path
             self.nuke_merge_ocio_env_path = None
-            self.ocio_display_label.setText(f"OCIO Config: {self.show_ocio_display_name}")
-            if self.original_ocio_env is None:
-                os.environ.pop("OCIO", None)
-            else:
-                os.environ["OCIO"] = self.original_ocio_env
+            self._base_ocio_env = self.original_ocio_env
+            self._base_ocio_display = self.show_ocio_display_name
+            self._apply_ocio_override()
             nuke16_found = False
             for i in range(self.nuke_combo.count()):
                 major, _ = _parse_nuke_display_version(self.nuke_combo.itemText(i))
@@ -4997,7 +5240,23 @@ class MainWindow(QMainWindow):
         nuke_merge_ocio_path = None
         ptgui_template_override_path = self.ptgui_template_override_input.text().strip() or None
         apply_ocio = run_step2
+        # Make sure $OCIO reflects the current override toggle before reading it / launching
+        # Nuke (IDT + final composite both inherit os.environ).
+        self._apply_ocio_override()
+        ocio_override = self._resolve_ocio_override()
+        if self.ocio_override_checkbox.isChecked() and ocio_override is None:
+            QMessageBox.warning(
+                self,
+                "OCIO override",
+                "OCIO override が有効ですが、指定パスが有効な .ocio/.ocioz ファイルではありません:\n"
+                f"{self.ocio_override_input.text().strip() or '(空)'}",
+            )
+            return
         ocio_config_path = str(os.environ.get("OCIO") or "").strip() if apply_ocio else None
+        # When an OCIO override is active, X-E5 develops through the No-Filter look and
+        # outputs carry a suffix so they don't collide with the plain "Fujifilm X-E5" IDT.
+        idt_xe5_override_colorspace = XE5_NOFILTER_IDT_COLORSPACE if ocio_override else None
+        idt_output_name_suffix = XE5_NOFILTER_OUTPUT_SUFFIX if ocio_override else None
         # DEV manual stitch: two explicit EXR folders (bracket + chart), both required.
         manual_bracket_dir = self.manual_bracket_input.text().strip() if self.is_dev_session else ""
         manual_chart_dir = self.manual_chart_input.text().strip() if self.is_dev_session else ""
@@ -5381,6 +5640,8 @@ class MainWindow(QMainWindow):
             final_output_dir=final_output_dir,
             idt_mode=apply_ocio,
             idt_ocio_config_path=ocio_config_path,
+            idt_xe5_override_colorspace=idt_xe5_override_colorspace,
+            idt_output_name_suffix=idt_output_name_suffix,
             idt_backend_pref=idt_backend_pref,
             idt_nuke_exe=idt_nuke_exe,
             idt_output_format=idt_output_format,
@@ -5415,6 +5676,8 @@ class MainWindow(QMainWindow):
                     f"Step2 IDT: backend={idt_backend_pref or '?'}, "
                     f"out={idt_output_format or 'tiff'}/{idt_output_bit_depth}bit, "
                     f"OCIO={ocio_config_path or '(none)'}"
+                    + (f", OVERRIDE={ocio_override} (X-E5->{idt_xe5_override_colorspace}, "
+                       f"suffix=_{idt_output_name_suffix})" if ocio_override else "")
                 )
             else:
                 step_choices.append("Step2 メタデータ反映 (IDT無効)")

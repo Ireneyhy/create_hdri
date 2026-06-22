@@ -122,7 +122,8 @@ def main(argv):
             for k, v in (
                 ("datatype", datatype),
                 ("compression", "Zip (1 scanline)"),
-                ("metadata", "all metadata"),  # Preserve all metadata from input
+                ("metadata", "all metadata"),
+                ("noprefix", True),
             ):
                 if write.knob(k):
                     try:
