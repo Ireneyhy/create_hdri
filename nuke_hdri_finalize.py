@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 import math
 import os
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 import nuke
@@ -184,31 +182,48 @@ def _pixel_to_pan_tilt(x, y, width, height):
     return lon, lat
 
 
-def _oiio_sun_lonlat(exr_path):
-    """Brightest-pixel (lon, lat, Lmax) of an equirect EXR, top-down image coords.
+def _brightest_pixel_fullscan(node, width, height, coarse_w=128, coarse_h=64, win=24):
+    """Brightest pixel (x, y, Lmax) in Nuke bottom-up coords -- dependency-free, headless-safe.
 
-    OIIO scans every pixel in C, so it reliably finds the small reprojected sun disc that a
-    sparse node sampler would step over, and it needs no detection blur (which would bias the
-    peak on a spherical-reprojection-sheared disc). EXR pixels are top-down, so the standard
-    lat = 90 - y/h*180 mapping is correct here (unlike Nuke node sampling, which is bottom-up)."""
-    import OpenImageIO as oiio
-    import numpy as np
+    A full per-pixel scan would be millions of node.sample() calls, so we area-downsample to
+    coarse_w x coarse_h and scan EVERY coarse pixel: the downsample preserves a small bright
+    sun disc as the brightest bin (the reliability OIIO's full argmax gave, which a sparse
+    grid sampler would step over), then refine at full res in a +/-win window around the
+    coarse hit. CurveTool's native 'Max Luma Pixel' is deliberately avoided -- its
+    validate-time knob writeback is unsupported under Nuke -t and silently returns zeros."""
+    rf = nuke.nodes.Reformat(inputs=[node])
+    rf["type"].setValue("to box")
+    rf["box_width"].setValue(coarse_w)
+    rf["box_height"].setValue(coarse_h)
+    rf["box_fixed"].setValue(True)
+    try:
+        best_v, bcx, bcy = -1.0, 0, 0
+        for y in range(coarse_h):
+            for x in range(coarse_w):
+                v = _luminance(rf, x, y)
+                if v > best_v:
+                    best_v, bcx, bcy = v, x, y
+    finally:
+        nuke.delete(rf)
 
-    buf = oiio.ImageBuf(exr_path)
-    if buf.has_error:
-        raise RuntimeError(f"OIIO could not read {exr_path}: {buf.geterror()}")
-    spec = buf.spec()
-    w, h, nch = spec.width, spec.height, spec.nchannels
-    arr = np.array(buf.get_pixels(oiio.FLOAT)).reshape(h, w, nch)
-    if nch >= 3:
-        lum = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
-    else:
-        lum = arr[..., 0]
-    idx = int(np.argmax(lum))
-    by, bx = divmod(idx, w)
-    lon = (bx / float(w)) * 360.0 - 180.0
-    lat = 90.0 - (by / float(h)) * 180.0
-    return lon, lat, float(lum.flat[idx])
+    tx = int(bcx * width / coarse_w)
+    ty = int(bcy * height / coarse_h)
+    best_v2, bx, by = -1.0, tx, ty
+    for y in range(max(0, ty - win), min(height, ty + win)):
+        for x in range(max(0, tx - win), min(width, tx + win)):
+            v = _luminance(node, x, y)
+            if v > best_v2:
+                best_v2, bx, by = v, x, y
+    return bx, by, best_v2
+
+
+def _nuke_sun_lonlat(node, width, height):
+    """Brightest-pixel (lon, lat, Lmax) of an equirect tap, in the top-down lon/lat frame the
+    solver works in. node.sample is Nuke bottom-up, so lat = y/h*180 - 90."""
+    bx, by, lmax = _brightest_pixel_fullscan(node, width, height)
+    lon = (bx / float(width)) * 360.0 - 180.0
+    lat = (by / float(height)) * 180.0 - 90.0
+    return lon, lat, lmax
 
 
 def _wrap_deg(a):
@@ -377,26 +392,23 @@ def main():
 
     sph = nuke.toNode("SphericalTransform1")
     if sph and sph.knob("panTiltRollOutput"):
-        # Render targets to small equirect EXRs and locate the sun with OIIO (scans every
-        # pixel: finds the tiny reprojected disc reliably, no detection-blur bias). The SUN
-        # BRANCH (SphericalTransform1 output, before Merge2) holds only the reprojected graded
-        # sun, so the loop can never lock onto the normal bracket's own clipped sun. All
-        # positions are OIIO top-down, so the solver works in one consistent frame.
-        tmpdir = tempfile.mkdtemp(prefix="hdri_sunalign_")
+        # Locate the sun with a dependency-free full-scan brightest-pixel finder (area
+        # downsample + full-res refine: finds the tiny reprojected disc reliably, no external
+        # lib, no temp-EXR round-trip). The SUN BRANCH (SphericalTransform1 output, before
+        # Merge2) holds only the reprojected graded sun, so the loop can never lock onto the
+        # normal bracket's own clipped sun. node.sample is Nuke bottom-up; _nuke_sun_lonlat
+        # flips to the top-down lon/lat frame so the solver works in one consistent frame.
+        # Sampling the tap re-pulls the reprojection through SphericalTransform1, so each
+        # measure() reflects the current panTiltRollOutput without an explicit render.
         tap_w, tap_h = 2048, 1024
 
-        def _mk_render(src_node):
+        def _mk_tap(src_node):
             rf = nuke.nodes.Reformat(inputs=[src_node])
             rf["type"].setValue("to box")
             rf["box_width"].setValue(tap_w)
             rf["box_height"].setValue(tap_h)
             rf["box_fixed"].setValue(True)
-            wr = nuke.nodes.Write(inputs=[rf])
-            wr["file_type"].setValue("exr")
-            wr["datatype"].setValue("32 bit float")
-            wr["create_directories"].setValue(True)
-            _set_node_colorspace(wr)
-            return rf, wr
+            return rf
 
         # The sun branch (sph) keeps the *sun* bracket's format (e.g. 17004x8502), but the
         # final merge is reformatted to Crop1's box (the normal bracket's size). Scaling those
@@ -405,21 +417,15 @@ def main():
         sun_crop = nuke.nodes.Crop(inputs=[sph])
         sun_crop["box"].setValue([0.0, 0.0, float(width), float(height)])
         sun_crop["crop"].setValue(False)
-        norm_rf, norm_wr = _mk_render(read_normal)
-        sun_rf, sun_wr = _mk_render(sun_crop)
-        norm_path = os.path.join(tmpdir, "norm.exr")
-        sun_path = os.path.join(tmpdir, "sun.exr")
-        norm_wr["file"].setValue(norm_path)
-        sun_wr["file"].setValue(sun_path)
+        norm_rf = _mk_tap(read_normal)
+        sun_rf = _mk_tap(sun_crop)
 
         # Target: the normal panorama's sun, measured the same way as the loop.
-        nuke.execute(norm_wr.name(), 1, 1)
-        target_lon, target_lat, target_lmax = _oiio_sun_lonlat(norm_path)
+        target_lon, target_lat, target_lmax = _nuke_sun_lonlat(norm_rf, tap_w, tap_h)
 
         def measure(pan, tilt):
             sph["panTiltRollOutput"].setValue([pan, tilt, 0.0])
-            nuke.execute(sun_wr.name(), 1, 1)
-            lon, lat, _lmax = _oiio_sun_lonlat(sun_path)
+            lon, lat, _lmax = _nuke_sun_lonlat(sun_rf, tap_w, tap_h)
             return lon, lat
 
         # Naive first-order seed (also the fallback). Sun pixel is Nuke bottom-up, so flip y
@@ -440,9 +446,8 @@ def main():
             print(f"[WARNING] Sun-align solve failed ({exc}); using first-order estimate "
                   f"pan={start_pan:.3f} tilt={start_tilt:.3f}")
         finally:
-            for _n in (sun_wr, sun_rf, norm_wr, norm_rf, sun_crop):
+            for _n in (sun_rf, norm_rf, sun_crop):
                 nuke.delete(_n)
-            shutil.rmtree(tmpdir, ignore_errors=True)
     else:
         print("[WARNING] SphericalTransform1.panTiltRollOutput not found; template sun reprojection left as-is")
 
