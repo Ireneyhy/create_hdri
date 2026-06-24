@@ -3082,8 +3082,13 @@ class WorkerThread(QThread):
                                 )
                                 step2_run_export_dirs[step2_key] = out_dir
                             cached_acescg = None
+                        # Canonical stem (not source_path.stem) so the written name matches
+                        # the Step2 cache-check (_cached_step2_output), the Step1 TIFF, and the
+                        # downstream _ACEScg glob -- otherwise a DxO source writes
+                        # "DSCF2764-DxO_DeepPRIME 3_ACEScg..." but the cache looks up
+                        # "DSCF2764_ACEScg..." and never reuses.
                         acescg_output = out_dir / self._idt_output_basename(
-                            source_path.stem, output_format, output_bit_depth
+                            canonical_raw_stem(source_path), output_format, output_bit_depth
                         )
                         if cached_acescg is not None:
                             self.progress_update.emit(
