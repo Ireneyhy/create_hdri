@@ -189,6 +189,30 @@ def _brightest_pixel_fullscan(node, width, height, coarse_w=256, coarse_h=128, w
     return bx, by, best_v2
 
 
+def _sun_centroid(node, width, height):
+    """Centre of the panorama's sun for disc placement. The sun is clipped and bloomed -- a
+    flat-topped plateau -- so the single brightest pixel is ambiguous and tends to land on a
+    plateau edge (visibly off-centre once exposure is lowered to where the blob is resolvable).
+    Seed with the peak, then take the luminance-weighted centroid of the bright region (>= half
+    the peak) in a local window, which for a roughly symmetric blob equals the true centre."""
+    px, py, peak = _brightest_pixel_fullscan(node, width, height)
+    if peak <= 0.0:
+        return float(px), float(py), peak
+    thresh = peak * 0.5
+    win = max(20, int(width * 0.008))
+    sx = sy = sw = 0.0
+    for y in range(max(0, py - win), min(height, py + win)):
+        for x in range(max(0, px - win), min(width, px + win)):
+            v = _luminance(node, x, y)
+            if v >= thresh:
+                sx += x * v
+                sy += y * v
+                sw += v
+    if sw <= 0.0:
+        return float(px), float(py), peak
+    return sx / sw, sy / sw, peak
+
+
 def _derive_output_dir(normal_exr):
     normal_path = Path(normal_exr)
     base_dir = normal_path.parent
@@ -295,9 +319,11 @@ def main():
     # (no alignment solve), no colour cast (single channel -> R=G=B). The sun bracket's
     # orientation is irrelevant because a scalar carries no position.
 
-    # Sun POSITION: brightest pixel of the normal panorama (this is where the plate's sun is).
-    nx, ny, _nlum = _brightest_pixel_fullscan(read_normal, width, height)
-    print(f"[INFO] Normal-pano sun at pixel ({nx},{ny}) of {width}x{height}")
+    # Sun POSITION: centroid of the normal panorama's sun (this is where the plate's sun is).
+    # Centroid, not brightest pixel: the clipped sun is a flat plateau whose brightest pixel
+    # lands on an edge -> disc visibly off-centre when exposure is lowered.
+    nx, ny, _nlum = _sun_centroid(read_normal, width, height)
+    print(f"[INFO] Normal-pano sun centroid at ({nx:.1f},{ny:.1f}) of {width}x{height}")
 
     # Sun INTENSITY: scalar from the graded sun bracket at ITS sun (orientation-independent).
     # Y = ACEScg/AP1 luminance (sampled in _sample_sun_intensity); single channel -> R=G=B.
