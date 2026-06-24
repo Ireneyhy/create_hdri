@@ -118,18 +118,6 @@ def _set_node_colorspace(node, colorspace=FINAL_COLORSPACE, required=False):
     return bool(applied)
 
 
-def _set_xy_knob(node_name, knob_name, x, y):
-    node = nuke.toNode(node_name)
-    if not node:
-        raise RuntimeError(f"Node not found: {node_name}")
-    knob = node.knob(knob_name)
-    if not knob:
-        raise RuntimeError(f"Knob not found: {node_name}.{knob_name}")
-    knob.setValue(float(x), 0)
-    knob.setValue(float(y), 1)
-    return node
-
-
 def _luminance(node, x, y):
     r = float(node.sample("red", x, y))
     g = float(node.sample("green", x, y))
@@ -137,60 +125,43 @@ def _luminance(node, x, y):
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
-def _find_brightest_point(node, coarse_cols=96, coarse_rows=48, refine_radius=96, refine_step=8):
-    width = int(node.width())
-    height = int(node.height())
-    if width <= 0 or height <= 0:
-        raise RuntimeError("Invalid input format on sun EXR")
+# ACEScg (AP1) luminance weights. The HDRI data is ACEScg, so Rec.709 weights would be wrong
+# for the sun's "輝度" -- use the CIE Y of the AP1 primaries.
+_AP1_LUMA = (0.2722287168, 0.6740817658, 0.0536895174)
 
-    best_x = width / 2.0
-    best_y = height / 2.0
-    best_v = -1.0
-
-    for row in range(coarse_rows):
-        y = min(height - 1, (row + 0.5) * height / coarse_rows)
-        for col in range(coarse_cols):
-            x = min(width - 1, (col + 0.5) * width / coarse_cols)
-            v = _luminance(node, x, y)
-            if v > best_v:
-                best_v = v
-                best_x = x
-                best_y = y
-
-    x0 = max(0, int(best_x) - refine_radius)
-    x1 = min(width - 1, int(best_x) + refine_radius)
-    y0 = max(0, int(best_y) - refine_radius)
-    y1 = min(height - 1, int(best_y) + refine_radius)
-
-    best_v2 = best_v
-    for y in range(y0, y1 + 1, max(1, refine_step)):
-        for x in range(x0, x1 + 1, max(1, refine_step)):
-            v = _luminance(node, x, y)
-            if v > best_v2:
-                best_v2 = v
-                best_x = x
-                best_y = y
-
-    print(f"[INFO] Brightest point detected at ({best_x:.2f}, {best_y:.2f}) luminance={best_v2:.6f}")
-    return best_x, best_y
+# Synthetic sun disc angular diameter (the real sun is ~0.53deg).
+_SUN_DISC_DEG = 0.53
 
 
-def _pixel_to_pan_tilt(x, y, width, height):
-    """Equirectangular pixel -> (pan, tilt) degrees. Pan: -180..180 across width, tilt: 90..-90 across height."""
-    lon = (float(x) / float(width)) * 360.0 - 180.0
-    lat = 90.0 - (float(y) / float(height)) * 180.0
-    return lon, lat
+def _luminance_ap1(node, x, y):
+    r = float(node.sample("red", x, y))
+    g = float(node.sample("green", x, y))
+    b = float(node.sample("blue", x, y))
+    return _AP1_LUMA[0] * r + _AP1_LUMA[1] * g + _AP1_LUMA[2] * b
 
 
-def _brightest_pixel_fullscan(node, width, height, coarse_w=128, coarse_h=64, win=24):
+def _sample_sun_intensity(node, x, y, radius=2):
+    """Neutral scalar (ACEScg/AP1 luminance Y) for the synthetic sun, robust to a hot/dead
+    pixel via the median of a small window. Taking the single Y value and painting it into
+    R=G=B is what discards the ND filter's colour cast."""
+    vals = sorted(
+        _luminance_ap1(node, x + dx, y + dy)
+        for dy in range(-radius, radius + 1)
+        for dx in range(-radius, radius + 1)
+    )
+    return vals[len(vals) // 2]
+
+
+def _brightest_pixel_fullscan(node, width, height, coarse_w=256, coarse_h=128, win=24):
     """Brightest pixel (x, y, Lmax) in Nuke bottom-up coords -- dependency-free, headless-safe.
 
     A full per-pixel scan would be millions of node.sample() calls, so we area-downsample to
     coarse_w x coarse_h and scan EVERY coarse pixel: the downsample preserves a small bright
     sun disc as the brightest bin (the reliability OIIO's full argmax gave, which a sparse
     grid sampler would step over), then refine at full res in a +/-win window around the
-    coarse hit. CurveTool's native 'Max Luma Pixel' is deliberately avoided -- its
-    validate-time knob writeback is unsupported under Nuke -t and silently returns zeros."""
+    coarse hit. `win` is widened to span a full coarse bin so the peak can never fall outside
+    the refine window on a large panorama. CurveTool's native 'Max Luma Pixel' is avoided --
+    its validate-time knob writeback is unsupported under Nuke -t and silently returns zeros."""
     rf = nuke.nodes.Reformat(inputs=[node])
     rf["type"].setValue("to box")
     rf["box_width"].setValue(coarse_w)
@@ -206,6 +177,7 @@ def _brightest_pixel_fullscan(node, width, height, coarse_w=128, coarse_h=64, wi
     finally:
         nuke.delete(rf)
 
+    win = max(win, int(width / coarse_w) + 2, int(height / coarse_h) + 2)
     tx = int(bcx * width / coarse_w)
     ty = int(bcy * height / coarse_h)
     best_v2, bx, by = -1.0, tx, ty
@@ -215,68 +187,6 @@ def _brightest_pixel_fullscan(node, width, height, coarse_w=128, coarse_h=64, wi
             if v > best_v2:
                 best_v2, bx, by = v, x, y
     return bx, by, best_v2
-
-
-def _nuke_sun_lonlat(node, width, height):
-    """Brightest-pixel (lon, lat, Lmax) of an equirect tap, in the top-down lon/lat frame the
-    solver works in. node.sample is Nuke bottom-up, so lat = y/h*180 - 90."""
-    bx, by, lmax = _brightest_pixel_fullscan(node, width, height)
-    lon = (bx / float(width)) * 360.0 - 180.0
-    lat = (by / float(height)) * 180.0 - 90.0
-    return lon, lat, lmax
-
-
-def _wrap_deg(a):
-    while a > 180.0:
-        a -= 360.0
-    while a < -180.0:
-        a += 360.0
-    return a
-
-
-def _align_sun_via_spherical(sph, measure, target_lon, target_lat,
-                             start_pan, start_tilt, tol=0.4, max_it=10, probe=4.0):
-    """Closed-loop solve for SphericalTransform1.panTiltRollOutput so the reprojected sun
-    lands on the normal panorama's sun. The sun and normal brackets are stitched
-    independently (their yaw origins can differ by up to ~180 deg), so the naive Euler delta
-    is only a first-order guess; we estimate the local Jacobian d(sun)/d(ptr) with two probe
-    renders and Newton-step to the target. `measure(pan, tilt)` sets panTiltRollOutput and
-    returns the reprojected sun's (lon, lat) in degrees. Returns (pan, tilt, residual_deg)."""
-
-    l0 = measure(start_pan, start_tilt)
-    lp = measure(start_pan + probe, start_tilt)
-    lt = measure(start_pan, start_tilt + probe)
-    j11 = _wrap_deg(lp[0] - l0[0]) / probe
-    j21 = (lp[1] - l0[1]) / probe
-    j12 = _wrap_deg(lt[0] - l0[0]) / probe
-    j22 = (lt[1] - l0[1]) / probe
-    det = j11 * j22 - j12 * j21
-    print(f"[INFO] Sun-align Jacobian det={det:.4f} [[{j11:.3f} {j12:.3f}][{j21:.3f} {j22:.3f}]]")
-    p, t = start_pan, start_tilt
-    if abs(det) < 1e-4:
-        sph["panTiltRollOutput"].setValue([p, t, 0.0])
-        print("[WARNING] Sun-align Jacobian near-singular; using first-order estimate")
-        return p, t, None
-
-    best = None
-    for it in range(max_it):
-        clon, clat = measure(p, t)
-        elon = _wrap_deg(target_lon - clon)
-        elat = target_lat - clat
-        emag = max(abs(elon), abs(elat))
-        if best is None or emag < best[0]:
-            best = (emag, p, t)
-        if abs(elon) < tol and abs(elat) < tol:
-            print(f"[INFO] Sun-align converged in {it + 1} step(s); residual=({elon:.2f},{elat:.2f}) deg")
-            return p, t, emag
-        dp = max(-40.0, min(40.0, (j22 * elon - j12 * elat) / det))
-        dt = max(-40.0, min(40.0, (-j21 * elon + j11 * elat) / det))
-        p += dp
-        t += dt
-
-    sph["panTiltRollOutput"].setValue([best[1], best[2], 0.0])
-    print(f"[WARNING] Sun-align did not reach {tol} deg in {max_it} iters; using best residual={best[0]:.2f} deg")
-    return best[1], best[2], best[0]
 
 
 def _derive_output_dir(normal_exr):
@@ -376,80 +286,59 @@ def main():
 
     _set_knob("Crop1", "box", [0.0, 0.0, float(width), float(height)])
 
-    # Transform1 = mask (radial) placement: drop the radial disc on the sun in the *sun*
-    # bracket. A Nuke Transform pivots scale around 'center', so a disc authored at the
-    # format centre lands at (translate + center). Offset translate by the centre so the
-    # disc sits ON the sun, otherwise the stencil masks the sun out and the merge is black.
+    # --- Synthetic neutral sun -------------------------------------------------------------
+    # The sun bracket is shot through an ND filter that tints it. The old method reprojected
+    # those graded pixels onto the panorama, which (a) carried the ND colour cast into the
+    # HDRI and (b) left a ~1deg position error because the sun and normal stitches are solved
+    # into different orientations. Instead we take only a SCALAR luminance from the graded sun
+    # bracket and paint a neutral disc directly on the normal panorama's sun: exact position
+    # (no alignment solve), no colour cast (single channel -> R=G=B). The sun bracket's
+    # orientation is irrelevant because a scalar carries no position.
+
+    # Sun POSITION: brightest pixel of the normal panorama (this is where the plate's sun is).
+    nx, ny, _nlum = _brightest_pixel_fullscan(read_normal, width, height)
+    print(f"[INFO] Normal-pano sun at pixel ({nx},{ny}) of {width}x{height}")
+
+    # Sun INTENSITY: scalar from the graded sun bracket at ITS sun (orientation-independent).
+    # Y = ACEScg/AP1 luminance (sampled in _sample_sun_intensity); single channel -> R=G=B.
+    grade = nuke.toNode("Grade1")
+    if not grade:
+        grade = nuke.nodes.Grade(inputs=[read_sun])
+        grade["blackpoint"].setValue(0.1)
+        grade["multiply"].setValue(100000)
+        print("[WARNING] Template missing Grade1; created default Grade (blackpoint 0.1, x100000)")
     sun_w = int(read_sun.width())
     sun_h = int(read_sun.height())
-    sun_x, sun_y = _find_brightest_point(read_sun)
-    t1 = nuke.toNode("Transform1")
-    cx = t1["center"].value(0) if t1 and t1.knob("center") else 0.0
-    cy = t1["center"].value(1) if t1 and t1.knob("center") else 0.0
-    _set_xy_knob("Transform1", "translate", sun_x - cx, sun_y - cy)
-    print(f"[INFO] Sun radial (mask) on sun at ({sun_x:.1f},{sun_y:.1f}); "
-          f"Transform1.translate=({sun_x - cx:.1f},{sun_y - cy:.1f}) center=({cx:.1f},{cy:.1f})")
+    sx, sy, _slum = _brightest_pixel_fullscan(grade, sun_w, sun_h)
+    sun_value = _sample_sun_intensity(grade, sx, sy)
+    print(f"[INFO] Sun-bracket sun at ({sx},{sy}); neutral disc value[Y]={sun_value:.3f}")
 
-    sph = nuke.toNode("SphericalTransform1")
-    if sph and sph.knob("panTiltRollOutput"):
-        # Locate the sun with a dependency-free full-scan brightest-pixel finder (area
-        # downsample + full-res refine: finds the tiny reprojected disc reliably, no external
-        # lib, no temp-EXR round-trip). The SUN BRANCH (SphericalTransform1 output, before
-        # Merge2) holds only the reprojected graded sun, so the loop can never lock onto the
-        # normal bracket's own clipped sun. node.sample is Nuke bottom-up; _nuke_sun_lonlat
-        # flips to the top-down lon/lat frame so the solver works in one consistent frame.
-        # Sampling the tap re-pulls the reprojection through SphericalTransform1, so each
-        # measure() reflects the current panTiltRollOutput without an explicit render.
-        tap_w, tap_h = 2048, 1024
+    # Build the neutral disc on a pano-sized black canvas and max it over the normal pano.
+    # Radius from the sun's angular size (~0.53deg). Radial softness is a pixel falloff that
+    # eats a small disc's centre, so keep it 0 and rely on Radial's own edge anti-aliasing;
+    # the disc value is set directly (R=G=B=Y).
+    radius_px = max(2.0, width * (_SUN_DISC_DEG / 2.0) / 360.0)
+    fmt_name = f"hdri_pano_{width}x{height}"
+    try:
+        nuke.addFormat(f"{width} {height} 1 {fmt_name}")
+    except Exception:
+        pass
+    black = nuke.nodes.Constant()
+    black["color"].setValue([0.0, 0.0, 0.0, 0.0])
+    black["format"].setValue(fmt_name)
+    disc = nuke.nodes.Radial(inputs=[black])
+    disc["area"].setValue([nx - radius_px, ny - radius_px, nx + radius_px, ny + radius_px])
+    disc["softness"].setValue(0.0)
+    disc["color"].setValue([sun_value, sun_value, sun_value, 1.0])
+    print(f"[INFO] Synthetic sun disc: centre=({nx},{ny}) radius={radius_px:.1f}px "
+          f"(={_SUN_DISC_DEG:.3f}deg)")
 
-        def _mk_tap(src_node):
-            rf = nuke.nodes.Reformat(inputs=[src_node])
-            rf["type"].setValue("to box")
-            rf["box_width"].setValue(tap_w)
-            rf["box_height"].setValue(tap_h)
-            rf["box_fixed"].setValue(True)
-            return rf
-
-        # The sun branch (sph) keeps the *sun* bracket's format (e.g. 17004x8502), but the
-        # final merge is reformatted to Crop1's box (the normal bracket's size). Scaling those
-        # different widths to a 2:1 box shifts longitude by ~the width ratio, so crop the sun
-        # branch to Crop1's geometry first or the solve lands the sun a few degrees off.
-        sun_crop = nuke.nodes.Crop(inputs=[sph])
-        sun_crop["box"].setValue([0.0, 0.0, float(width), float(height)])
-        sun_crop["crop"].setValue(False)
-        norm_rf = _mk_tap(read_normal)
-        sun_rf = _mk_tap(sun_crop)
-
-        # Target: the normal panorama's sun, measured the same way as the loop.
-        target_lon, target_lat, target_lmax = _nuke_sun_lonlat(norm_rf, tap_w, tap_h)
-
-        def measure(pan, tilt):
-            sph["panTiltRollOutput"].setValue([pan, tilt, 0.0])
-            lon, lat, _lmax = _nuke_sun_lonlat(sun_rf, tap_w, tap_h)
-            return lon, lat
-
-        # Naive first-order seed (also the fallback). Sun pixel is Nuke bottom-up, so flip y
-        # to top-down to match the OIIO frame; Newton corrects the residual.
-        sun_lon_td = (sun_x / float(sun_w)) * 360.0 - 180.0
-        sun_lat_td = (sun_y / float(sun_h)) * 180.0 - 90.0
-        start_pan = _wrap_deg(target_lon - sun_lon_td)
-        start_tilt = target_lat - sun_lat_td
-        sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])  # fallback
-        print(f"[INFO] Target (normal) sun=({target_lon:.2f},{target_lat:.2f}) Lmax={target_lmax:.4g}; "
-              f"sun native~=({sun_lon_td:.2f},{sun_lat_td:.2f}); seed ptr=({start_pan:.2f},{start_tilt:.2f})")
-        try:
-            pan, tilt, _resid = _align_sun_via_spherical(
-                sph, measure, target_lon, target_lat, start_pan, start_tilt)
-            print(f"[INFO] SphericalTransform1.panTiltRollOutput solved: pan={pan:.3f} tilt={tilt:.3f} roll=0")
-        except Exception as exc:
-            sph["panTiltRollOutput"].setValue([start_pan, start_tilt, 0.0])
-            print(f"[WARNING] Sun-align solve failed ({exc}); using first-order estimate "
-                  f"pan={start_pan:.3f} tilt={start_tilt:.3f}")
-        finally:
-            for _n in (sun_rf, norm_rf, sun_crop):
-                nuke.delete(_n)
-    else:
-        print("[WARNING] SphericalTransform1.panTiltRollOutput not found; template sun reprojection left as-is")
+    merge = nuke.toNode("Merge2")
+    if not merge:
+        raise RuntimeError("Template missing Merge2")
+    merge.setInput(0, read_normal)
+    merge.setInput(1, disc)
+    merge["operation"].setValue("max")
 
     write_nodes = _configure_write_nodes(output_dir, output_stem)
 
