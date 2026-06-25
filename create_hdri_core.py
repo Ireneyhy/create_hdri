@@ -166,7 +166,10 @@ class Config:
 
         # Define tool paths
         self.nuke_script = SCRIPT_DIR / "nuke_merge.py"
-        self.nuke_file = k_tools_root / "pipeline/create_hdri/nuke_merge/Nuke_HDRI_Merge_v2.nk"
+        if k_tools_root:
+            self.nuke_file = k_tools_root / "pipeline/create_hdri/nuke_merge/Nuke_HDRI_Merge_v2.nk"
+        else:
+            self.nuke_file = SCRIPT_DIR / "nuke_merge" / "Nuke_HDRI_Merge_v2.nk"
         self.final_hdri_nuke_script = SCRIPT_DIR / "nuke_hdri_finalize.py"
         self.ptgui_exe = None
         self.darktable_style = None

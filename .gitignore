@@ -4,6 +4,7 @@
 .idea
 __pycache__/
 *.pyc
+.DS_Store
 /nuke_merge/data/
 .codex
 /nuke_merge/Nuke_HDRI_Merge_v2.nk

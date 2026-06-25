@@ -4321,7 +4321,7 @@ class MainWindow(QMainWindow):
 
         self.final_template_input = QLineEdit()
         self.final_template_input.setPlaceholderText("Nukeテンプレート (.nk)")
-        self.final_template_input.setText("/mnt/project05/L25001_CHJ2/ColorManagement/PTGuiTemplate/hdri_merge_sample_v001.nk")
+        self.final_template_input.setText(os.environ.get("K_HDRI_FINAL_TEMPLATE", ""))
         self.final_template_input.textChanged.connect(self.refresh_output_preview_labels)
         self.final_template_browse_btn = QPushButton("テンプレート参照…")
         self.final_template_browse_btn.clicked.connect(self.browse_final_template)

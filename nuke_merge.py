@@ -85,9 +85,8 @@ def remap_paths():
     """
     Updates the paths for Read nodes dynamically based on the OS.
     """
-    # Define base paths. The 'r' prefix is CRITICAL for the Windows path.
-    linux_base = "/mnt/tools"
-    windows_base = "Y:/tools"
+    linux_base = os.environ.get("HDRI_REMAP_LINUX_BASE", "/mnt/tools")
+    windows_base = os.environ.get("HDRI_REMAP_WINDOWS_BASE", "Y:/tools")
 
     system = platform.system()
     print(f"[INFO] Running on {system}. Remapping paths...")
@@ -108,7 +107,10 @@ def remap_paths():
             nodes_updated += 1
 
     if nodes_updated == 0:
-        print("[INFO] No Read node file paths needed OS remapping (no /mnt/tools or Y:/tools base found).")
+        print(
+            "[INFO] No Read node file paths needed OS remapping "
+            f"(no {linux_base} or {windows_base} base found)."
+        )
 
 
 def connect_tiffs_by_brightness(tiff_dir, merge_node_name="HDRI_Merge"):

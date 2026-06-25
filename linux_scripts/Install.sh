@@ -2,15 +2,17 @@
 set -euo pipefail
 
 LIBRAW_VERSION="0.22.0"
-LIBRAW_TAR="/mnt/tool/app/LibRaw/Linux/LibRaw-${LIBRAW_VERSION}.tar.gz"
+LIBRAW_TAR="${LIBRAW_TAR:-}"
 BUILD_DIR="${HOME}/tools_build"
 SRC_DIR="${BUILD_DIR}/LibRaw-${LIBRAW_VERSION}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 echo "[INFO] Checking prerequisites..."
 
-if [[ ! -f "${LIBRAW_TAR}" ]]; then
-    echo "[ERROR] LibRaw archive not found: ${LIBRAW_TAR}"
+if [[ -z "${LIBRAW_TAR}" || ! -f "${LIBRAW_TAR}" ]]; then
+    echo "[ERROR] LibRaw archive not found."
+    echo "        Set LIBRAW_TAR to a local LibRaw-${LIBRAW_VERSION}.tar.gz archive and re-run:"
+    echo "        LIBRAW_TAR=/path/to/LibRaw-${LIBRAW_VERSION}.tar.gz $0"
     exit 1
 fi
 
