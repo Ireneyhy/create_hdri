@@ -33,8 +33,3 @@ The application looks for common install locations and also supports environment
 python3 app.py
 ```
 
-## Notes For Public Distribution
-
-This repository includes tool presets, color profiles, and OCIO/PTGui assets under `data/`. Verify that every bundled asset is redistributable for your intended public license before publishing.
-
-No open-source license is included yet. Add a license file before publishing if you want others to have explicit rights to use, modify, or redistribute the code.
